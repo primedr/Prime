@@ -1,0 +1,476 @@
+/// @copyright Copyright 2026 Stephen McCauley
+///
+/// Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+/// documentation files (the “Software”), to deal in the Software without restriction, including without limitation
+/// the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and
+/// to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+///
+/// The above copyright notice and this permission notice shall be included in all copies or substantial portions
+/// of the Software.
+///
+/// THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+/// INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+/// PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+/// COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN
+/// AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+/// WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+#include "prime_notification.h"
+
+using namespace prime;
+
+std::shared_ptr<notification> notification::def_instance;
+
+///-----------------------------------------------------------------------------
+///
+notification::notification
+()
+: thread_shutdown(false)
+{
+    if ( !carrier_mtx )
+    {
+        carrier_mtx = std::unique_ptr<std::recursive_mutex>(new std::recursive_mutex());
+    }
+    
+    std::unique_lock<std::recursive_mutex> block(*carrier_mtx);
+    
+    if ( !carriers )
+    {
+        carriers = std::unique_ptr<carrier_map>(new carrier_map());
+    }
+    
+    thread = std::make_unique<std::thread>([this] { thread_entry(); });
+}
+
+///-----------------------------------------------------------------------------
+///
+notification::~notification
+()
+{
+    active_.store(false, std::memory_order_release);   // must be first
+    
+    // Unregister all carriers (this calls their destructors, which set active_=false)
+    {
+        std::unique_lock<std::recursive_mutex> lock(*carrier_mtx);
+
+        while (!carriers->empty())
+        {
+            auto it = carriers->begin();
+
+            carrier_unregister(it->first);   // this destroys the carrier → ~carrier() runs → active_=false
+        }
+    }
+
+    // Now safe to destroy everything else
+
+    thread_shutdown = true;
+    dispatch_queue.shutdown();
+    dispatch_queue.clear();
+    
+    if (thread && thread->joinable())
+        thread->join();
+    
+    if (log_file.is_open())
+        log_file.close();
+    
+    carriers->clear();
+}
+
+///-----------------------------------------------------------------------------
+///
+bool notification::carrier_available
+(
+    const std::string &car      ///< carrier name
+)
+{
+    return carriers->find(car) != carriers->end();
+}
+
+///-----------------------------------------------------------------------------
+///
+std::vector<std::string> notification::carrier_list
+( )
+{
+    std::vector<std::string> list;
+
+    for ( const auto& car : *carriers )
+    {
+        list.push_back(car.first);
+    }
+
+    return list;
+}
+
+///-----------------------------------------------------------------------------
+///
+binding_id notification::bind
+(
+    const std::string               &car,     ///< carrier name
+    const std::string               &top,     ///< topic name
+    handle<void(const package&)>    &&h        ///< handle object
+)
+{
+    std::unique_lock<std::recursive_mutex> block(*carrier_mtx);
+    
+    carrier_register(car);
+    
+    auto ritr = carriers->find(car);
+    
+    if (ritr == carriers->end() || !h.cb_)
+    {
+        return invalid_callback_id;
+    }
+    
+    binding_id id = ritr->second->bind(top, std::move(h.cb_));
+    
+    if (id == invalid_callback_id)
+    {
+        return id;
+    }
+    
+    // RAII only for receiver objects
+
+    receiver* rcv = nullptr;
+
+    if (h.owner_.has_value())
+    {
+        if (auto* p = prime::any_cast<receiver*>(&h.owner_))
+            rcv = *p;
+    }
+
+    if (rcv)
+    {
+        rcv->connections_.emplace_back( scoped_connection(connection(this, car, top, id)) );
+    }
+    
+    // Tracking for unbind_all(&obj) — works for both tracked and untracked.
+    //
+    // owner_ can contain three distinct types depending on the make_handle path:
+    //   receiver*   — tracked object (make_handle with Obj : receiver), set in prime_notification.h
+    //   const void* — untracked object, set in make_handle_impl::create in prime_handle.h
+    //   nullptr     — free function / lambda (no owner)
+
+    const void* owner_key = nullptr;
+
+    if (h.owner_.has_value())
+    {
+        if (auto* p = prime::any_cast<receiver*>(&h.owner_))
+            owner_key = static_cast<const void*>(*p);
+        else if (auto* p = prime::any_cast<const void*>(&h.owner_))
+            owner_key = *p;
+    }
+
+    if (owner_key)
+    {
+        std::lock_guard<std::mutex> lock(receiver_mutex_);
+        receiver_bindings_[owner_key].emplace_back(car, top, id);
+    }
+    
+    return id;
+}
+
+///-----------------------------------------------------------------------------
+///
+bool notification::bind_valid
+(
+    const std::string &car,         ///< carrier name
+    const std::string &top,         ///< topic name
+    const binding_id &cid          ///< reference to the callback ID
+)
+{
+    carrier_map::iterator ritr = carriers->find(car);
+
+    if ( ritr != carriers->end() )
+    {
+        std::unique_lock<std::recursive_mutex> block(*carrier_mtx);
+
+        bool status = ritr->second->bind_valid(top, cid);
+
+        return status;
+    }
+
+    return false;
+}
+
+///-----------------------------------------------------------------------------
+///
+void notification::unbind
+(
+    const std::string &car,     ///< carrier name
+    const std::string &top,     ///< topic name
+    binding_id &cid            ///< reference to a carrier callback ID iterator
+)
+{
+    if (!active_.load(std::memory_order_acquire))
+    {
+        return;
+    }
+    
+    try
+    {
+        std::lock_guard<std::recursive_mutex> block(*carrier_mtx);
+        
+        carrier_map::iterator ritr = carriers->find(car);
+        
+        if (ritr == carriers->end())
+        {
+            return;   // carrier already gone - silent (shutdown case)
+        }
+        
+        if (!ritr->second->active_.load(std::memory_order_acquire))    // Extra safety: check carrier active
+        {
+            return;
+        }
+        
+        ritr->second->unbind(top, cid);
+    }
+    catch (const std::exception& e)
+    {
+        return;
+    }
+    catch (...)
+    {
+        return;
+    }
+}
+
+///-----------------------------------------------------------------------------
+///
+void notification::unbind_all
+(
+    const void *owner    ///< pointer to the owner object
+)
+{
+    if (!owner) return;
+    
+    std::lock_guard<std::mutex> lock(receiver_mutex_);
+    
+    auto it = receiver_bindings_.find(owner);
+    if (it == receiver_bindings_.end()) return;
+    
+    for (auto& entry : it->second)
+    {
+        auto [c, t, id] = entry;
+        binding_id temp = id;
+        unbind(c, t, temp);
+    }
+    
+    receiver_bindings_.erase(it);
+}
+
+///-----------------------------------------------------------------------------
+///
+bool notification::forward
+(
+    const std::string &car,      ///< carrier name
+    const std::string &top,      ///< topic name
+    delivery del                 ///< response mechanism being requested
+)
+{
+    // create a notification pkg_content
+
+    package pkg(pkg_header(timestamp(), delivery::FORWARD, del, top, car));
+
+    // push to the carrier
+
+    carrier_map::iterator ritr = carriers->find(car);
+
+    if ( ritr == carriers->end() )
+    {
+        return false;
+    }
+    else if ( !ritr->second->active_.load(std::memory_order_acquire))
+    {
+        return false;
+    }
+
+    ritr->second->forward(pkg);
+
+    return true;
+}
+
+///-----------------------------------------------------------------------------
+///
+bool notification::dispatch
+(
+    const std::string &car,     ///< carrier name
+    const std::string &top,     ///< topic name
+    delivery del                ///< response mechanism being requested
+)
+{
+    // create a notification pkg_content
+
+    package pkg(pkg_header(timestamp(), delivery::DISPATCH, del, top, car));
+
+    // push to the notification queue
+
+    dispatch_queue.push(pkg);
+
+    return true;
+}
+
+///-----------------------------------------------------------------------------
+///
+void notification::history_active
+(
+    const std::string  &car,    ///< carrier name
+    bool               active   ///< true = enable history, false = disable
+)
+{
+    std::unique_lock<std::recursive_mutex> lock(*carrier_mtx);
+
+    auto itr = carriers->find(car);
+    
+    if (itr != carriers->end())
+    {
+        itr->second->history(active);
+    }
+}
+
+///-----------------------------------------------------------------------------
+///
+void notification::history_limit
+(
+    const std::string &car, ///< carrier name
+    size_t limit            ///< maximum history entries per topic (0 = unlimited)
+)
+{
+    std::unique_lock<std::recursive_mutex> lock(*carrier_mtx);
+
+    auto itr = carriers->find(car);
+    
+    if (itr != carriers->end())
+    {
+        itr->second->history_limit(limit);
+    }
+}
+
+///-----------------------------------------------------------------------------
+///
+std::optional<package> notification::history_last
+(
+    const std::string &car,     ///< carrier name
+    const std::string &top      ///< topic to retrieve
+)
+{
+    carrier_map::iterator ritr = carriers->find(car);
+    
+    return ritr != carriers->end() ? ritr->second->history_last(top) : std::optional<package>();
+}
+
+///-----------------------------------------------------------------------------
+///
+package_list notification::history_list
+(
+    const std::string &car,     ///< carrier name
+    const std::string &top      ///< topic to retrieve history for
+)
+{
+    carrier_map::iterator ritr = carriers->find(car);
+   
+    return ritr != carriers->end() ? ritr->second->history_list(top) : package_list();
+}
+
+///-----------------------------------------------------------------------------
+///
+void notification::log_open
+(
+    const std::string           &car,   ///< The carrier to log
+    const std::filesystem::path &pth,   ///< The file to log into
+    bool                        state   ///< Enable or disable logging
+)
+{
+    // If log file isn't already open/exist
+    if(!log_file.is_open())
+        log_file.open(pth, std::ofstream::out);
+
+    //Enable or disable logging
+    carriers->at(car)->logging(state);
+}
+
+///-----------------------------------------------------------------------------
+///
+void notification::log_close
+(
+)
+{
+    log_file.close();
+}
+
+///-----------------------------------------------------------------------------
+///
+bool notification::carrier_register
+(
+    const std::string &car      ///< carrier name
+)
+{
+    std::lock_guard<std::recursive_mutex> block(*carrier_mtx);
+
+    carrier_map::iterator ritr = carriers->find(car);
+
+    if ( ritr == carriers->end() )   // unavailable so add it
+    {
+        bool res;
+        std::tie(std::ignore, res) = carriers->insert(carrier_pair(car, std::unique_ptr<carrier>(new carrier(car, log_file))));
+
+        return res;
+    }
+
+    return false;
+}
+
+///-----------------------------------------------------------------------------
+///
+bool notification::carrier_unregister
+(
+    const std::string &car      ///< carrier name
+)
+{
+    std::lock_guard<std::recursive_mutex> block(*carrier_mtx);
+
+    carrier_map::iterator ritr = carriers->find(car);
+
+    if ( ritr == carriers->end() )
+    {
+        return true;
+    }
+
+    // remove the carrier
+
+    carriers->erase(ritr);
+ //   history_store.erase(car);
+
+    return true;
+}
+
+///-----------------------------------------------------------------------------
+///
+void notification::thread_entry
+()
+{
+    while ( !thread_shutdown )
+    {
+        dispatch_queue.wait();
+
+        while ( !dispatch_queue.empty() && !thread_shutdown )
+        {
+            package pkg = dispatch_queue.front();
+
+            std::unique_lock<std::recursive_mutex> lock(*carrier_mtx, std::try_to_lock);
+            
+            if ( lock.owns_lock() )
+            {
+                carrier_map::iterator ritr = carriers->find(pkg.header().carrier);
+
+                if ( ritr != carriers->end() )
+                {
+                    ritr->second->dispatch(pkg);
+                }
+            }
+            else
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        }
+    }
+}

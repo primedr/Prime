@@ -1,0 +1,5 @@
+CMakeUserPresets.json
+build**
+.vscode
+*.user
+.DS_Store

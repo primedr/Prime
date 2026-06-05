@@ -1,0 +1,137 @@
+# CMakeLists.txt for prime_notification system
+cmake_minimum_required(VERSION 3.20...3.28)
+project(prime_notification LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+# ────────────────────────────────────────────────────────────────────────────────
+# Find dependencies
+# ────────────────────────────────────────────────────────────────────────────────
+
+find_package(Catch2 3 REQUIRED)
+
+# ────────────────────────────────────────────────────────────────────────────────
+# Library: prime_notification (static)
+# ────────────────────────────────────────────────────────────────────────────────
+
+add_library(prime_notification STATIC)
+
+target_sources(prime_notification PRIVATE
+    # Headers (included for IDEs/intellisense)
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_notification/src/prime_carrier.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_notification/src/prime_carrier.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_notification/src/prime_connection.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_notification/src/prime_notification.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_notification/src/prime_notification.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_notification/src/prime_package.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_notification/src/prime_receiver.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_notification/src/prime_topic.h
+
+    # Sources
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_notification/src/prime_carrier.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_notification/src/prime_connection.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_notification/src/prime_notification.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_notification/src/prime_topic.cpp
+)
+
+target_include_directories(prime_notification PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_notification/src
+    ${CMAKE_SOURCE_DIR}/core/libs/prime_core/src
+)
+
+# If you have any additional dependencies (e.g. pthread, filesystem), add them here
+# target_link_libraries(prime_notification PUBLIC Threads::Threads)
+
+# ────────────────────────────────────────────────────────────────────────────────
+# Executable: Unit tests
+# ────────────────────────────────────────────────────────────────────────────────
+
+add_executable(prime_notification_unit_tests)
+
+target_sources(prime_notification_unit_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/unit_tests/prime_notification_test.cpp   # main Catch2 tests
+)
+
+target_link_libraries(prime_notification_unit_tests PRIVATE
+    prime_notification
+    Catch2::Catch2WithMain
+)
+
+# Enable CTest integration for Catch2
+include(CTest)
+include(Catch)
+catch_discover_tests(prime_notification_unit_tests)
+
+# Optional: set output names / properties
+#set_target_properties(prime_notification_unit_tests PROPERTIES
+#    OUTPUT_NAME "prime_notification_unit_tests"
+#)
+
+# ────────────────────────────────────────────────────────────────────────────────
+# Executable: Example application (prime_notication_basic.cpp)
+# ────────────────────────────────────────────────────────────────────────────────
+
+add_executable(prime_notification_basic)
+
+target_sources(prime_notification_basic PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/apps/basic/src/prime_notification_basic.cpp
+)
+
+target_link_libraries(prime_notification_basic PRIVATE
+    prime_notification
+)
+
+set_target_properties(prime_notification_basic PROPERTIES
+    OUTPUT_NAME "prime_notification_basic"
+)
+
+# ────────────────────────────────────────────────────────────────────────────────
+# Executable: Example application (prime_notication_robust.cpp)
+# ────────────────────────────────────────────────────────────────────────────────
+
+add_executable(prime_notification_robust)
+
+target_sources(prime_notification_robust PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/apps/robust/src/prime_notification_robust.cpp
+)
+
+target_link_libraries(prime_notification_robust PRIVATE
+    prime_notification
+)
+
+set_target_properties(prime_notification_robust PROPERTIES
+    OUTPUT_NAME "prime_notification_robust"
+)
+
+# ────────────────────────────────────────────────────────────────────────────────
+# Executable: Example application (prime_notication_performance.cpp)
+# ────────────────────────────────────────────────────────────────────────────────
+
+add_executable(prime_notification_performance)
+
+target_sources(prime_notification_performance PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/apps/performance/src/prime_notification_performance.cpp
+)
+
+target_link_libraries(prime_notification_performance PRIVATE
+    prime_notification
+)
+
+set_target_properties(prime_notification_performance PROPERTIES
+    OUTPUT_NAME "prime_notification_performance"
+)
+
+# ────────────────────────────────────────────────────────────────────────────────
+# Optional: install targets (uncomment if needed)
+# ────────────────────────────────────────────────────────────────────────────────
+# install(TARGETS prime_notification
+#     ARCHIVE DESTINATION lib
+#     LIBRARY DESTINATION lib
+#     RUNTIME DESTINATION bin
+# )
+# install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/
+#     DESTINATION include/prime
+#     FILES_MATCHING PATTERN "*.h"
+# )
