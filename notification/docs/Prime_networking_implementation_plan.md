@@ -8,7 +8,7 @@ This plan orders the work for `Prime_networking_design.md` (revision 3) on the `
 
 ## 1. Working method
 
-- Each phase builds, passes every test (old and new), and is committed before the next starts.
+- Each phase builds, runs **all** unit tests (old and new) and **all** examples (old and new) successfully, and is committed before the next starts.
 - Builds with the existing `debug` and `release` presets on macOS and Linux, without new warnings at `-Wall -Wextra`.
 - Code follows the existing style: `///` comments on declarations, parameter comments on definitions, `.h` with `.hpp` for inline templates, MIT header.
 - Tests use Catch2 v3 and the existing helpers. Sharing tests use the loopback hub in deterministic mode and a test timestamper, so they never wait on real time.
@@ -29,6 +29,12 @@ This plan orders the work for `Prime_networking_design.md` (revision 3) on the `
 
 ## Phase 0. Fix existing issues (design §2)
 
+**Before any change:** build everything and run every existing unit test and example, recording the results as the starting point:
+- unit tests: `prime_threadpool_test` (core) and `prime_notification_test` (notification);
+- examples: `prime_threadpool_basic`, `prime_threadpool_robust`, `prime_threadpool_performance`, `prime_notification_basic`, `prime_notification_robust`, `prime_notification_performance`.
+
+Any existing failure is reported before work continues, so it isn't mistaken for a regression later. The two performance examples' results become the baseline for [B4].
+
 | Fix | Change | New test in `prime_notification_test.cpp` |
 | --- | --- | --- |
 | E1 | Remove `#include <format>`. | Build at `-std=c++17` (phase 7). |
@@ -36,6 +42,8 @@ This plan orders the work for `Prime_networking_design.md` (revision 3) on the `
 | E3 | `topic::notify` catches per receiver and continues. | A throwing receiver doesn't stop the next one. |
 | E4 | Template `forward`/`dispatch` look up under the lock; `forward` returns `false` for a missing carrier. | `forward` to a missing carrier returns `false`. |
 | E5 | `topic::notify` copies receivers under the lock and calls outside it. | A receiver unbinds itself during delivery without deadlock. |
+
+**After the fixes:** all existing unit tests, the new tests above and all six existing examples run again and must pass. The examples are also registered with CTest (each must exit with status 0), so `ctest` runs them along with the unit tests from here on.
 
 ## Phase 1. Core (`prime_core`)
 
@@ -144,6 +152,15 @@ Single `.cpp` files like the existing examples, printing each step.
 | `network_reconnect` | Closing and reopening the transport; the offline queue; catch-up; a late arrival. |
 | `network_auth` | The guide's basic authenticator, then `hmac_authenticator`; a store with the wrong token rejected. |
 | `network_performance` | Throughput and latency over loopback [B3]; local benchmark comparison [B4]. |
+
+**Unit tests** (new `notification/unit_tests/prime_network_examples_test.cpp`): each example's scenario is repeated as a Catch2 test that checks the outcome instead of printing it:
+- basic: the shared carrier's value appears in the second store with an identical header; the local carrier's value doesn't.
+- startup: the late joiner lists both peers and holds every current value once `sync_finished` is raised.
+- reconnect: packages published while closed arrive in order after reopening; the late arrival is flagged and not current.
+- auth: stores with the basic authenticator and the same tag exchange packages; with `hmac_authenticator`, a store with the wrong token is rejected with `auth_failed` and none of its packages are accepted.
+- performance: a short run reaches a lower bound well under the B3 target, so the test stays reliable on slow CI machines; the full target is checked in phase 7.
+
+Each new example is also registered with CTest. The phase ends with every unit test and every example, old and new, passing.
 
 ## Phase 6. Documentation
 
