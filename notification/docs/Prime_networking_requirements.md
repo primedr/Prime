@@ -1,8 +1,8 @@
 # Prime networking: requirements
 
-Draft for review · Revision 8 · Dec 14, 2026
+Draft for review · Revision 9 · Dec 14, 2026
 
-Appendix A lists findings in the current Prime code that affect these requirements. The design that meets them is `Prime_networking_design.md`, and the work is ordered in `Prime_networking_implementation_plan.md`.
+The design that meets these requirements is `Prime_networking_design.md`, and the work is ordered in `Prime_networking_implementation_plan.md`. Appendix A lists findings in the current code that affect them.
 
 ---
 
@@ -10,440 +10,276 @@ Appendix A lists findings in the current Prime code that affect these requiremen
 
 Each Prime instance in an application is a data store: packages are published on carriers and topics, delivered to receivers, and kept in history so any part of the application can read current values. Today that store is local to one process.
 
-Networking lets an application **share** chosen packages with the data stores of other applications. A shared package appears in every other store that accepts it, under the same carrier and topic, exactly as if it had been published there.
+Networking lets an application **share** chosen carriers with the stores of other applications. A package published on a shared carrier also appears in every other store that shares that carrier, under the same carrier and topic, exactly as if it had been published there.
 
-The model follows the principle Prime already uses locally: **a notification is sent without regard to who is listening, and the sender has no knowledge of who is listening.** Application notifications are never addressed to a store, and their delivery never depends on which stores exist. Each receiving store decides for itself what to accept. The one place Prime learns which other stores exist is its internal start-up protocol, which needs to find someone to synchronise with (D2).
+The model follows the principle Prime already uses locally: **a notification is sent without regard to who is listening.** Application notifications are never addressed to a store, and their delivery never depends on which stores exist. The one place Prime learns which other stores exist is its internal start-up protocol, which needs to find someone to get current values from.
 
 In short:
 
-- Sharing is off by default. Only carriers registered as shared send packages to the network.
-- A carrier can be shared only if it was registered as shared. Carriers are local by default.
-- Prime never sets up networking. The application supplies a transport object that connects, moves frames and, if wanted, encrypts them. Prime only hands it frames and is told when frames arrive and when the connection opens or closes.
-- Authentication is optional and pluggable. With none registered, Prime accepts whatever the transport delivers. Prime ships one ready-made authenticator, built from a shared token, for transports that don't check who is sending.
-- Every store keeps packages in timestamp order, so stores that have received the same packages hold the same history and the same current values.
-- When a store starts or reconnects, an internal protocol on the `prime.link` carrier discovers the other stores. Each shared carrier then requests its own current values from the oldest store that shares it, and only then sends its own shared notifications.
-- How bytes move between stores, and how they are protected on the way, is the job of the transport and the application, not Prime.
+- Carriers are local by default. A carrier registered as shared sends to the network and accepts from it.
+- Prime never sets up networking. The application supplies a transport object that connects, moves frames and, if wanted, encrypts them. The transport also carries the sharing settings and, optionally, an authenticator that proves frames come from a trusted sender.
+- Every store keeps each topic's history in timestamp order, so stores that have received the same packages hold the same history and the same current values.
+- When a store starts or reconnects, an internal protocol discovers the other stores, and each shared carrier gets its current values from the oldest store that shares it.
 
 ## 2. Terminology
 
 | Term | Meaning |
 | --- | --- |
 | Store | One `prime::notification` instance: its carriers, topics, receivers and history. |
-| Node | A process with one or more stores taking part in sharing. It is identified by a node id. |
-| Shared package | A package published on a shared carrier, which goes to the network as well as to the local store. |
+| Node | A process taking part in sharing, identified by a node id. |
 | Shared carrier | A carrier registered as shared. Only shared carriers send packages to, or accept packages from, the network. |
-| Pluggable service | A small abstract class Prime defines and the application may implement and register, such as the timestamper, transport or authenticator (section 5.1). |
-| Authentication code | An optional value carried by every frame, produced and checked by the registered authenticator (A1). |
 | Origin | The node id of the node that first published a package. |
-| Package id | A number that identifies a package uniquely within its origin, used to drop duplicates. |
-| Timestamp | The time a package was first published, in microseconds. Stores order history by it. |
-| Codec | The encoder and decoder for one payload type. |
-| Encoding | The layout of a whole frame, such as CBOR or JSON. |
-| Frame | One package turned into bytes, ready to go over the network: a short prefix, the header, the payload and, if an authenticator is registered, its code. Prime hands each frame to the transport as one block of bytes; how the transport splits or wraps it into network packets is its own business. Each package becomes one frame; a package too big for the transport's maximum frame size is not sent, and a local event reports it. |
-| Transport | The component that moves frames between nodes. It decides the topology: broadcast, relay server or direct links. |
-| `prime.link` | Prime's internal shared carrier for discovery, synchronisation, heartbeats and leaving. Applications don't publish on it. |
-| Peer | Another store (application) found through discovery. Presence is tracked per store, never per carrier. |
-| Source of truth | For one carrier, the oldest store that shares it. A shared carrier gets its current values from it. |
+| Package id | A number identifying a package uniquely within its origin, used to drop duplicates. |
+| Timestamp | The time a package was first published, in microseconds. History is ordered by it. |
+| Frame | One package turned into bytes for the network: a short prefix, the envelope, and the authentication code if the transport has an authenticator. The transport moves it as one block of bytes. |
+| Transport | The application's object that moves frames between nodes, holds the sharing settings and optionally an authenticator. |
+| Authenticator | An optional object, attached to the transport, that adds a code to each outgoing frame and checks it on incoming frames. |
+| Timestamper | An optional object giving Prime the current time. |
+| `prime.link` | Prime's internal shared carrier for discovery, synchronisation and heartbeats. |
+| `prime.status` | A local carrier on which Prime publishes sharing events. Never shared. |
+| Peer | Another store found through discovery. Presence is tracked per store, never per carrier. |
+| Source of truth | For one carrier, the oldest store that shares it. |
 
 ## 3. Principles
 
-Every requirement is held to these rules.
-
-1. **P1 Opt-in.** An application that never shares sees no change in behaviour, speed or API. Core additions are small, and their defaults keep today's semantics.
+1. **P1 Opt-in.** An application that never registers a transport sees no change in behaviour, speed or API use.
 2. **P2 Application-neutral.** Prime never knows what a topic or payload means.
-3. **P3 Same model locally and remotely.** A shared package arrives as an ordinary package on an ordinary carrier. Receivers and history can't tell where it came from unless they read the header.
-4. **P4 Publish without knowledge of listeners.** Application notifications are published without knowledge of who is listening. They are never addressed to a particular store, no reply is expected, and their delivery never depends on which stores exist. Each receiver decides alone whether to accept. Only Prime's internal start-up protocol (D) learns which stores exist, and only so that a starting store can synchronise.
-5. **P5 Bring your own transport.** Prime frames and checks packages; moving bytes is a pluggable interface. The transport decides how frames reach other nodes. No sockets are needed inside the libraries.
-6. **P6 Standard C++17 only.** No platform APIs and no third-party dependencies in the libraries. Type identity stays independent of RTTI.
-7. **P7 Convergent by timestamp.** Any two stores that have accepted the same packages hold them in the same order and report the same current value for every topic, without coordinating.
-8. **P8 Fail safe, never fatal.** Bad input, unknown types, failed authentication, lost connections and full queues are reported locally and survived. They never crash a node or corrupt history.
-9. **P9 Networking and protection belong to the application.** Prime never opens connections, chooses addresses or encrypts. The application's transport does all of that (T1). Authentication is optional (A1); Prime offers a ready-made authenticator but requires none.
-10. **P10 Testable without a network or a clock.** Any number of stores can share in one process, with time supplied by the test.
+3. **P3 Same model locally and remotely.** A shared package arrives as an ordinary package on an ordinary carrier.
+4. **P4 Publish without knowledge of listeners.** Application notifications are never addressed to a store, expect no reply, and don't depend on which stores exist. Only the start-up protocol learns which stores exist.
+5. **P5 The application owns networking.** Prime never opens connections, chooses addresses or encrypts. The transport does all of that.
+6. **P6 Standard C++17 only.** No platform APIs and no third-party dependencies in the libraries.
+7. **P7 Convergent by timestamp.** Stores that have accepted the same packages hold them in the same order and report the same current values.
+8. **P8 Fail safe, never fatal.** Bad input, failed authentication, lost connections and full queues are reported as events and survived.
+9. **P9 Small API.** Sharing adds as few calls as possible; everything else happens in the background on Prime's own threads.
 
-## 4. Conventions
+## 4. API summary
 
-- **Must**: required for version 1. **Should**: wanted in version 1, and can slip only by explicit decision. **May**: optional. **Later**: not in version 1, but the version 1 design must not prevent it.
-- Ids are stable for review: N (core notification), S (serialization), L (sharing), D (start-up, discovery and presence), A (security), F (flow control), T (transport), I (integration and API), O (observability), B (build, platforms and performance), V (verification).
+The whole addition to `notification`:
+
+```cpp
+bool carrier_register(const std::string& car, carrier_options opt = {});   // changed: opt.shared
+void timestamper_register(std::shared_ptr<timestamper> ts);
+void timestamper_unregister();
+bool transport_register(std::shared_ptr<transport> t);                       // sharing starts
+bool transport_unregister(const std::shared_ptr<transport>& t);              // sharing stops
+std::vector<peer_info> peer_list() const;
+```
+
+Plus the service classes in `prime_core`: `timestamper`, `transport` (with its settings and optional authenticator), `authenticator`, and the ready-made `hmac_authenticator`.
 
 ## 5. Responsibilities
 
 | Concern | Prime provides | The application provides |
 | --- | --- | --- |
-| What is shared | A shared flag on carrier registration, off by default | Which carriers to share |
-| Who may take part | An optional authenticator interface, and a ready-made HMAC authenticator | Connection security in its transport, or a registered authenticator |
-| Payloads | A codec registry, built-in codecs and `prime::value` | Codecs for its own types, or a mapping onto `prime::value` |
-| Order and consistency | Origin, id and timestamp on every package; history in timestamp order; duplicate removal | How to present concurrent changes |
-| Start-up | Discovery, synchronisation from the oldest store, a peer list, heartbeats and leave announcements on `prime.link` | Discovery and heartbeat timings |
-| Transport | The abstract `prime::transport` class and a loopback transport for tests | Its own transport: connecting, addressing, reconnecting, encryption and topology |
-| Protection | Nothing beyond optional frame authentication | Encryption, keys, certificates and control of the network, all within its transport |
-| Observability | Local events | What to do with them |
-| Bindings | A C++ API designed so a C wrapper is thin | Language bindings and engine integrations |
+| What is shared | The `shared` carrier option | Which carriers to share |
+| Networking | The abstract `transport` class and a loopback transport for tests | Its own transport: connecting, addresses, reconnecting, encryption, topology |
+| Trust | The `authenticator` interface and `hmac_authenticator` | Whether to use one, and the token |
+| Time | The `timestamper` interface and the system clock default | Optionally a better time source |
+| Payloads | `prime::value`, built-in codecs and a codec registry | Codecs for its own types, or sending `prime::value` |
+| Consistency | Header identity, timestamp order, hybrid clock, duplicate removal | How to present concurrent changes |
+| Start-up | Discovery, synchronisation, heartbeats, peer list | Timings, if the defaults don't suit |
 
 ---
-
-### 5.1 Pluggable services
-
-Prime defines a few small abstract classes. The application implements and registers its own where it wants different behaviour. Each has a default where a sensible one exists. The frame encoding (CBOR or JSON) is not a service; it is chosen in the sharing configuration (S10).
-
-| Service | Purpose | Default | Requirement |
-| --- | --- | --- | --- |
-| `prime::timestamper` | Where time comes from | System clock | N12 |
-| `prime::transport` | Connecting, moving frames, encryption. Registering one turns sharing on | None: no transport means no networking | T1 |
-| `prime::authenticator` | Proving frames come from a trusted sender | None; a ready-made HMAC authenticator is available | A1 |
-
-All services work the same way. The interfaces live in `prime_core`. Each is registered with a notification instance through a matching pair of calls, for example `timestamper_register` and `timestamper_unregister`, `transport_register` and `transport_unregister`, `authenticator_register` and `authenticator_unregister`. Unregistering returns to the default. Every service must be safe to call from the threads stated in its requirement, must not throw across Prime's API, and is held by shared pointer so its lifetime is clear.
 
 ## 6. Requirements
 
-### 6.1 Core notification additions (N)
+Must: required for version 1. Should: wanted in version 1.
 
-Each of these is useful without sharing, for tests, tooling and game loops, and each defaults to today's behaviour (P1).
+### 6.1 Notification changes (N)
 
-**N1. Header identity fields.** *(Must)*
-`pkg_header` gains `origin` (node id string, empty means this process), `id` (unique per origin, assigned on first publish) and a numeric timestamp (microseconds since the Unix epoch) beside the existing string. Package ids stay unique across restarts of the same node, for example by combining a per-run value with a counter, so duplicates are never confused with new packages. All of these are preserved unchanged through forward, dispatch and history.
+**N1. Header identity.** *(Must)*
+`pkg_header` gains `origin` (node id string), `run` and `id` (together unique per origin across restarts), a numeric timestamp in microseconds beside the existing string, and `flags`. They are preserved through forward, dispatch and history.
 
-**N2. Header metadata.** *(Must)*
-`pkg_header` gains a small string-to-string map (`meta`) for application tags. Prime carries and stores it but never interprets it. Keys starting with `prime.` are reserved for Prime. Keys and values are strings only: metadata is for small tags such as request ids, priorities or labels, and anything structured belongs in the payload. The total size of the map is limited by configuration (S5).
+**N2. RTTI-free type identity.** *(Must)*
+`pkg_header::type_` (a `std::type_index`) is replaced by `prime::any`'s compile-time `type_token`, so payload types can be identified without RTTI and looked up in the codec registry.
 
-**N4. Publish with an existing header.** *(Must)*
-`forward` and `dispatch` gain overloads that take a complete header, so a received or imported package enters a carrier exactly as it was sent. These overloads never reassign the origin, id or timestamp.
+**N3. Carrier options.** *(Must)*
+`carrier_register(car, carrier_options opt = {})` replaces the current signature. `carrier_options` holds `shared`, false by default. Existing calls are unchanged and register local carriers.
 
-**N6. History in timestamp order.** *(Must)*
-Each topic's history is kept in timestamp order, not arrival order. A package that arrives late with an earlier timestamp is inserted in its place. Equal timestamps are ordered by origin, then by package id, so every store breaks ties the same way. `history_last` returns the package with the latest timestamp. When `history_limit` trims a topic, the earliest packages by timestamp are removed. For packages published locally with today's API, timestamp order and publish order are the same, so existing behaviour is unchanged.
+**N4. History in timestamp order.** *(Must)*
+Each topic's history is kept in timestamp order, ties broken by origin, then run, then id. `history_last` returns the newest. `history_limit` trims the oldest. For packages published locally, timestamp order and publish order are the same, so existing behaviour is unchanged.
 
-**N8. RTTI-free payload type identity.** *(Must)*
-Today `pkg_header::type_` is a `std::type_index` from `typeid`, which breaks the RTTI-independence that `prime::any` was built for and can't be serialized. The header must carry `prime::any`'s compile-time type token instead, or as well. The codec registry (S1) is keyed by that token.
+**N5. Late arrivals.** *(Must)*
+A package older than its topic's current value is inserted into history in its place, never becomes `history_last`, and is still delivered to receivers with the `late` flag set, so receivers that care only about current values can ignore it. A newer package is always delivered and becomes current, however late it arrives.
 
-**N9. Defined local delivery order.** *(Must)*
-Today a `forward` on a carrier can be delivered ahead of packages an earlier `dispatch` left in that carrier's queue. The local order rule must be written down and tested, so that receivers and history see a predictable order.
+**N6. Timestamper.** *(Must)*
+`prime_core` defines an abstract `timestamper` returning microseconds since the Unix epoch. The default uses the system clock as today. `timestamper_register` replaces it and `timestamper_unregister` restores the default. Notification stamps every package from it, and sharing uses it for its timers. A timestamper must be thread-safe, must not throw, and should be cheap.
 
-**N10. Topic removal.** *(Should)*
-`topic_remove(carrier, topic)` publishes a removal marker (a tombstone) that is delivered, recorded, and shared on a shared carrier, like any package. In timestamp order, a removal hides every earlier package on that topic, even one that arrives after the removal, and only a package stamped after the removal brings the topic back. Every store therefore agrees on whether a topic exists. Without this, removed entities stay in history and in catch-up for good.
+**N7. Defined local delivery order.** *(Must)*
+The rule for delivery order on one carrier, including how `forward` relates to earlier `dispatch` calls, is written down and tested.
 
-**N12. Timestamper.** *(Must)*
-`prime_core` defines an abstract `prime::timestamper` class that returns the current time in microseconds since the Unix epoch. `prime_notification` gets every header timestamp from it, and the string timestamp is formatted from that number. The default timestamper uses the same system clock calls notification uses today, so behaviour is unchanged unless an application registers its own.
+**N8. Removing a topic's value.** *(Must)*
+No special call. An application marks a value as gone by publishing an empty package on the topic; it is ordered, shared and synchronised like any other value. The user guide describes this convention.
 
-An application can register its own timestamper with a notification instance, so time can come from wherever it trusts: an internet time library, its own server, a transport's relay, or a time sync it builds itself. Tests and simulations register a controllable timestamper (P10). The sharing module's timers use the same timestamper.
+### 6.2 Serialization (S)
 
-A timestamper must be safe to call from any thread, must not throw, and should be cheap, because it is called for every package. Prime does not assume its time never goes backwards; ordering rules on top of it (Q2) handle that.
+**S1. `prime::value`.** *(Must)*
+A tree value type in `prime_core`: null, bool, int64, double, string, bytes, array, or string-keyed map, with throwing and non-throwing accessors. Usable without networking.
 
-### 6.2 Payload serialization (S)
+**S2. CBOR and JSON.** *(Must)*
+`prime::value` converts to and from CBOR (RFC 8949, deterministic encoding) and JSON (lossless: large integers, bytes, and whole numbers versus decimals all survive a round trip). Both are written without dependencies. The transport's settings choose which one frames use; receivers decode either.
 
-`prime::any` payloads stay as they are for local use. Only packages that are shared need a codec.
+**S3. Payload codecs.** *(Must)*
+A registry maps a payload type to a stable wire name and back, with encode and decode functions through `prime::value`. Built-in codecs: empty, bool, fixed-width integers, float, double, `std::string`, bytes, and `prime::value`. Registering a type or name twice is refused.
 
-**S1. Codec registry.** *(Must)*
-An encoder and decoder can be registered for each payload type. A codec is keyed by the type token (N8), has a stable wire name so two builds agree, and has a codec version. Registering two codecs for one type or one wire name is reported as an error. Built-in codecs cover empty payloads, bool, the fixed-width signed and unsigned integers, float, double, `std::string`, raw bytes (`std::vector<uint8_t>`) and `prime::value`.
+**S4. Frame format.** *(Must)*
+Every frame starts with a fixed prefix (magic, format version, encoding), followed by the envelope (header fields, carrier, topic, wire name, payload) and, if the transport has an authenticator, its code. Unknown envelope fields are ignored, so newer versions can add fields.
 
-**S2. Tree value type.** *(Must)*
-`prime::value` can hold null, bool, int64, double, string, bytes, an array of values, or a string-keyed map of values. It has a built-in codec. Its accessors include non-throwing forms. Most applications can share only this type and never write a codec.
+**S5. Decode limits and failures.** *(Must)*
+Everything from the network is untrusted. Decoders enforce limits on size, nesting depth, string length and item count, never throw, and report failures as events. A package with no codec on either side is dropped and reported.
 
-`prime::value` lives in `prime_core`, so any Prime application can use it without sharing: for configuration, for reading and writing JSON, or as a mixed-type payload in ordinary local notifications. The user guide shows it as the preferred replacement for `std::map<std::string, std::any>` payloads.
-
-**S3. Frame format.** *(Must)*
-Every frame starts with a small fixed prefix: a format version and an encoding id (S10). After the prefix comes one envelope: the header fields from N1, N2 and N8, carrier, topic, payload wire name, codec version, and payload bytes, laid out by the frame's encoding, followed by an authentication code if an authenticator is registered (A1). Decoders ignore optional fields they don't know, so newer senders can add fields. Any frame can be rendered as JSON for logs and debugging, whatever encoding it was sent in (Should).
-
-**S4. Failure is reported, never fatal.** *(Must)*
-A payload with no codec, or bytes that fail to decode, is dropped with a local error event (L10), and processing carries on.
-
-**S5. Decode limits.** *(Must)*
-Everything that arrives from the network is untrusted. Decoders enforce configurable limits on frame size, nesting depth, string and byte length, collection size and metadata size. A frame that breaks a limit is dropped and reported locally.
-
-**S6. Conversion between `prime::value`, JSON and CBOR.** *(Should)*
-`prime::value` converts to and from JSON text and CBOR, in `prime_core`. Debugging, configuration, tools and the JSON rendering of frames (S3) all use this.
-
-**Placement.** The codec registry (S1), the built-in codecs, and the JSON and CBOR encodings (S10) live in `prime_core` or `prime_notification`, so they don't depend on networking.
-
-**S7. Deterministic encoding.** *(Should)*
-The same value always encodes to the same bytes, for example with map keys in sorted order. Tests, hashing and duplicate checks rely on this.
-
-**S10. Selectable encodings.** *(Must)*
-How frames are encoded is a pluggable interface. Prime ships two encodings, written without third-party dependencies:
-- **CBOR** (RFC 8949), compact and binary, using its deterministic encoding rules (S7). This is the default.
-- **JSON**, human-readable. 64-bit integers that JSON readers can't hold exactly are sent as strings, raw bytes as base64, and whole numbers and decimals are kept apart by a fixed rule, so a round trip through JSON loses nothing.
-
-Because senders don't know their receivers (P4), nothing is negotiated: the sending application chooses the encoding in its configuration, and every frame names its encoding in its prefix. A receiver decodes either built-in encoding and drops, with a local event, any frame in an encoding it doesn't know.
-
-Frames pass through these layers, each of them optional except encoding:
-
-```
-package → encoding (S10) → authentication code (A1, optional) → transport (the application's: may encrypt)
-```
-
-### 6.3 Sharing (L)
-
-Sharing is part of `prime_notification`. Its code only runs once a transport is registered, so an application that never registers one sees no change (P1). A CMake option can leave it out of the build entirely (B2).
-
-**L1. Node id.** *(Must)*
-Each node has a node id. By default it is a random 128-bit id, or the application sets one so it survives restarts. The node id is used only as a package's origin. Prime keeps no list of other nodes (P4).
-
-**L2. Shared carriers.** *(Must)*
-`carrier_register` gains a shared flag, false by default. A carrier registered without it is local: nothing on it is ever sent, and nothing received for it is ever accepted. On a shared carrier, every package is published locally exactly as today and is also sent to the network. Whether a package is shared is decided only by its carrier; an individual publish can't override it. Anything that should stay local belongs on a local carrier. The return value of `forward` and `dispatch` stays `bool` and describes local delivery only; stores on other nodes are never counted or reported (P4).
-
-**L3. Starting and stopping sharing.** *(Must)*
-Sharing starts when the application registers a transport with the notification instance: `pn.transport_register(transport)`, exactly as a timestamper is registered. Version 1 takes one transport at a time; registering a second while one is registered is refused. `pn.transport_unregister(transport)` removes it and stops sharing. Optionally the application registers an authenticator first (`pn.authenticator_register`, A1) and sets the sharing configuration (`pn.network_configure(config)`, I4). No token or address is given to Prime; those belong to the transport.
-
-**L4. Receiving.** *(Must)*
-For every frame the transport delivers, the receiving store:
-1. decodes it, within the decode limits (S5);
-2. drops it, with a local event, if an authenticator is registered and it rejects the frame (A1);
-3. drops it, with a local event, if its carrier isn't registered here as shared;
-4. drops it if this store has already accepted a package with the same origin and id;
-5. drops it if its origin is this node, so a node never accepts its own packages back;
-6. otherwise publishes it into the local carrier with its original header (N4), by dispatch.
-
-A received package is never sent on again by the receiving store. Prime sends no reply, acknowledgement or rejection to the sender (P4). A dropped package is visible only through the receiver's local events.
-
-**L5. Order.** *(Must)*
-Packages from one origin on one carrier are delivered to receivers in the order that origin published them, as long as the transport delivers them in order. There is no order across different origins beyond timestamps: history is kept in timestamp order (N6), so `history_last` converges (P7) even when packages arrive in different orders at different stores.
-
-**L6. Late arrivals.** *(Must)*
-A package newer than a topic's current value is always delivered and becomes `history_last`, however late it arrives.
-
-A package **older** than the topic's current value (a late arrival) is inserted into history at its place in time and does not become `history_last`. By default it is still delivered to receivers, because many packages are informative rather than time-sensitive and receivers expect to be told. Its header carries a `late` flag, so receivers that care only about current values can check it and ignore the package. A carrier option turns delivery of late arrivals off, for carriers that hold only current values; their late arrivals then go into history only.
-
-**L7. Clock skew.** *(Must)*
-Timestamps come from each node's timestamper (N12), so ordering is only as good as those clocks. Applications that need closer agreement between nodes register a timestamper that synchronizes time.
-
-On top of whatever timestamper is registered, Prime applies a **hybrid logical clock** rule to shared carriers: a node never stamps a package earlier than the latest timestamp it has seen on that carrier, locally or received. When the timestamper's time is behind, the new timestamp is the latest seen plus the smallest step. This guarantees that a package published in response to another always sorts after it, even when clocks disagree, while timestamps stay close to real time. It is on by default for shared carriers and can be switched off per carrier. The user guide explains the effect of skew and how to choose a timestamper.
-
-**L8. Catch-up.** *(Must)*
-A store that starts late, or was disconnected, obtains current values through the start-up protocol (D3 to D9).
-
-**L9. Offline sending.** *(Must)*
-Before a transport is registered, or if none ever is, shared carriers behave exactly like local carriers and nothing is queued for the network. Once sharing has started, while the transport is down, shared packages are kept in an outgoing queue, bounded at a size the application sets, and sent in order when it is back. Queued packages can optionally be merged per topic so only the latest is kept. When the queue is full, the oldest packages are dropped with a local event. As a Should, the queue survives an application restart.
-
-**L10. Local events.** *(Must)*
-Sharing state is published on a local system carrier (for example `prime.status`), which is never shared, so applications watch it with the same bind API. Events cover the transport opening, closing and failing; suspend and resume; discovery started and finished; synchronisation started and finished per carrier; peers joining, leaving and dropping; packages dropped on receipt, with the reason (failed authentication, carrier not shared here, decode failure, limit exceeded, duplicate, unknown encoding); offline queue full; and errors. Events never include authenticator secrets (A2).
-
-**L11. Suspend and resume.** *(Must)*
-`suspend()` announces leaving (D8), then stops sending and receiving cleanly and stops timers. `resume()` restarts them and goes through start-up again (D9) before sending the offline queue. Applications that are paused in the background, such as mobile apps, rely on this.
-
-### 6.4 Start-up, discovery and presence (D)
-
-**D1. The `prime.link` carrier.** *(Must)*
-The sharing module uses an internal shared carrier, `prime.link`, for discovery, synchronisation requests and replies, heartbeats and leave announcements. Its frames go through the same transport and authenticator as any other. Applications don't publish on it; they see its effects through the peer list (D7) and local events (L10).
-
-**D2. Scope of P4.** *(Must)*
-Application notifications never depend on which stores exist (P4). Only discovery and synchronisation learn about other stores, and only to find where to get current values and to keep the peer list.
-
-**D3. Stores and carriers.** *(Must)*
-Discovery and presence are per store: whole stores join, leave and drop. Synchronisation is per carrier: each shared carrier is responsible for getting its own current values (D6). Carriers being registered or unregistered are never announced.
-
-**D4. Discovery.** *(Must)*
-Sharing starts when a transport is registered (L3). When a transport reports that it has opened, the store publishes a discovery request on `prime.link` with its node id and start time. Every store that hears it replies on `prime.link` with its node id and start time, and adds the newcomer to its peer list. Discovery ends after a configurable waiting time, because a store can't know how many others exist. If nobody replies, the store is the first.
-
-**D5. Source of truth.** *(Must)*
-For each shared carrier, the source of truth is the oldest store that shares it: the earliest start time, with ties broken by node id.
-
-**D6. Carrier synchronisation.** *(Must)*
-Each shared carrier gets its own current values, independently of the others. When discovery has finished, or later when a carrier is registered as shared after discovery, the carrier sends a synchronisation request datagram on `prime.link`, addressed to the oldest peer by a field in the frame, with the carrier name and the newest timestamp the store holds on that carrier (zero if none). Every store may see the request; only the addressed peer acts on it.
-- If that peer shares the carrier, it replies with the current value of every topic on the carrier stamped after that timestamp, plus any removal markers (N10) stamped after it, then sends "synchronisation complete" for that carrier on `prime.link`. The values are sent as ordinary packages on that carrier, with their original headers, marked as synchronisation replies for the requester; other stores ignore them.
-- If it doesn't share the carrier, it replies "not shared here", and the carrier asks the next oldest peer.
-- If no peer shares the carrier, or there are no peers, the carrier is synchronised with nothing to receive.
-- If the peer leaves or drops during synchronisation, the carrier asks the next oldest.
-
-Until a carrier is synchronised, its own shared publishes are delivered locally and queued for the network (L9). Packages received from other stores on that carrier are accepted and merged throughout, since timestamp order (N6) puts them in place.
-
-**D7. Peer list.** *(Must)*
-An API returns the stores this store has found: node id, start time, when each was last heard, and its state. Changes raise local events. The peer list is for information only; delivery of application notifications never depends on it (D2).
-
-**D8. Leaving and heartbeats.** *(Must)*
-Leaving and heartbeats are per store, never per carrier. A store announces on `prime.link` that it is leaving when it stops or suspends. Each store sends one heartbeat on `prime.link` at a configurable interval. A peer not heard from within a configurable timeout is marked as dropped, removed from the peer list and reported with a local event.
-
-**D9. Reconnecting.** *(Must)*
-After the transport reconnects, or the store resumes, it goes through discovery again, and every shared carrier synchronises again. Each request carries the newest timestamp the carrier already holds, so only what it missed is sent.
-
-**D10. Restarting.** *(Must)*
-Stores have no saved state for now. A restarted store starts empty and synchronises like any new store. If the application gives it the same node id as before, peers see it as the same node with a new start time, so it is now the newest store.
-
-**D11. Documented limits.** *(Must)*
-Synchronisation flows one way, from the source of truth to the requesting carrier. When two groups of stores have worked apart and reconnect, changes made only in the group without the oldest store are not pulled back into it; they reach other stores only if they are published again. The user guide states this. Two-way synchronisation is Later.
-
-### 6.5 Security (A)
-
-**A1. Optional frame authenticator.** *(Must)*
-`prime_core` defines an abstract `prime::authenticator`, registered with `pn.authenticator_register` like the timestamper: it states its code size, produces a code for each outgoing frame, and verifies the code on each incoming frame. With no authenticator registered (the default), frames carry no code and Prime accepts whatever the transport delivers, so keeping outsiders out is entirely the transport's job. With one registered, every frame on shared carriers and on `prime.link` carries a code, and frames that fail verification are dropped with a local event. Captured frames sent again are dropped as duplicates (L4). An authenticator adds most value where the transport doesn't check who is sending, such as broadcast on a local network or an open relay, and where frames pass through a relay that isn't fully trusted, because the code is checked end to end.
-
-**A2. Ready-made HMAC authenticator.** *(Should)*
-Prime ships `prime::hmac_authenticator`, constructed from a token string the application supplies. It signs each frame with HMAC-SHA256, using a small SHA-256 and HMAC implementation written without dependencies; this is authentication, not encryption, and frames stay readable. Its settings:
-- **Key derivation:** the key is derived from the token once, at construction, with a deliberately slow function (PBKDF2), so guessing the token from a captured frame is impractical even for moderately short tokens.
-- **Code size:** 16 bytes (a truncated HMAC-SHA256), configurable.
-
-The token is never sent, and never written to logs, history, events or JSON renderings of frames.
-
-**A3. Encryption belongs to the transport.** *(Must)*
-Prime contains no encryption and no encryption hook. An application that wants frames hidden encrypts them in its transport, for example with TLS or by encrypting in `send` and decrypting before handing frames to Prime. The transport reports whether it is encrypted (T1), and Prime shows this in its events.
-
-**A4. Exposure is documented.** *(Must)*
-Shared packages are sent whether or not any store will accept them, and authentication (A1) doesn't hide their contents, so anyone able to see the network can read them unless the transport encrypts them (A3). Without an authenticator and without a transport that checks senders, anyone on the network can inject packages. This is by design (P4, P9). The user guide states it plainly and explains when to use transport security, an authenticator, or both. Encryption doesn't hide message sizes or timing.
-
-### 6.6 Flow control and resource limits (F)
-
-**F1. Bounded queues.** *(Must)*
-Every queue in the sharing module is bounded, with a configurable size: the outgoing and offline queues, and incoming decode queues. What happens when each is full is defined and reported locally.
-
-### 6.7 Transport (T)
-
-Prime never sets up networking. The application writes the transport, and Prime only hands it frames and listens to what it reports.
+### 6.3 Transport, settings and authenticator (T)
 
 **T1. Transport class.** *(Must)*
-`prime_core` defines an abstract `prime::transport`, registered with `pn.transport_register` like the timestamper (L3). Prime calls it to send one whole frame (`send`, which must not block; the transport queues internally if it needs to), and asks for its maximum frame size and whether it is encrypted. The transport tells Prime what happened through protected calls: `opened()`, `closed()`, `received(frame)` and `error(code, text)`.
+`prime_core` defines an abstract `transport`. Prime calls `send(frame)` (must not block), and asks for `max_frame_size()`, `encrypted()` and `ordered()`. The application's transport reports `opened()`, `closed()`, `received(frame)` and `error(code, text)` through protected calls, from any thread. The transport owns connecting, addresses, reconnecting, encryption and topology.
 
-The application's transport owns everything about the network: connecting, addresses, reconnecting, encryption, authentication of connections, and topology (broadcast, relay or direct links). Prime never addresses a frame to a particular node.
+**T2. Transport settings.** *(Must)*
+The transport carries the sharing settings, with documented defaults: node id (random if empty), frame encoding (CBOR or JSON), queue size, decode limits, discovery window, heartbeat interval, peer timeout, synchronisation timeout and duplicate-memory duration. Prime reads them when the transport is registered and rejects invalid settings by refusing the registration.
 
-**T2. Connection state comes from the transport.** *(Must)*
-`opened()` starts discovery and synchronisation (D4, D6) and sends the offline queue (L9). `closed()` makes shared publishes queue. Prime never decides on its own that the network is up or down; heartbeats (D8) only judge whether peers are present.
+**T3. Authenticator on the transport.** *(Must)*
+`prime_core` defines an abstract `authenticator` (code size, sign, verify). An application may attach one to its transport. Prime then signs every outgoing frame before `send` and verifies every incoming frame before accepting it; frames that fail are dropped and reported. With none attached, frames carry no code and Prime accepts whatever the transport delivers.
 
-**T3. Threading.** *(Must)*
-`opened`, `closed`, `received` and `error` may be called from any thread. Prime queues what they report and handles it on its own thread (I1). Prime calls `send` from one thread at a time.
+**T4. Ready-made HMAC authenticator.** *(Should)*
+`hmac_authenticator`, built from a token string, signs frames with HMAC-SHA256 truncated to 16 bytes, using a key derived once from the token with PBKDF2. SHA-256, HMAC and PBKDF2 are implemented without dependencies. The token is never sent and never written to logs, history or events.
 
-**T5. Loopback transport with fault injection.** *(Must)*
-A ready-made `prime::transport` that connects several stores in one process, for tests, examples and running several nodes in one application. It can inject latency, reordering between senders, dropped frames, duplicates and disconnects.
+**T5. Registration and lifetime.** *(Must)*
+`transport_register` starts sharing and `transport_unregister` stops it (announcing that the store is leaving). Version 1 takes one transport at a time. After unregistering, or if the store is destroyed, calls from the transport are ignored and no callback reaches the application.
 
-**T7. Ordering expectations.** *(Must)*
-The guide states that Prime expects frames from one sender to arrive whole and in order (L5). A transport that can't promise this must say so; Prime still never corrupts history, but per-origin order is then not guaranteed.
+**T6. Connection state comes from the transport.** *(Must)*
+`opened()` starts discovery and synchronisation and sends queued packages. `closed()` makes shared publishes queue. An application pausing in the background closes its transport and reopens it on return; Prime then rediscovers and catches up.
 
-### 6.8 Integration, threading and API (I)
+**T7. Encryption belongs to the transport.** *(Must)*
+Prime contains no encryption. `encrypted()` is reported in events so an application can see whether frames are protected.
 
-**I1. Threading model.** *(Must)*
-Sharing runs in the background on Prime's own threads; there is no polled mode. Every internal thread is documented, along with which callbacks run on it. Applications whose UI or engine objects may only be touched on one thread hand packages to that thread themselves; the user guide shows how (receivers that queue for the main loop, reading current values from history each frame, or the framework's own "run on main thread" call).
+**T8. Loopback transport.** *(Must)*
+A ready-made transport connecting several stores in one process, for tests and examples, able to add delay, drop, duplicate and reorder frames, disconnect a store, and run deterministically under test control.
 
-**I2. No exceptions across the sharing API.** *(Must)*
-Errors come back as result codes and local events, so a C wrapper stays simple. Existing APIs keep their current behaviour.
+### 6.4 Sharing behaviour (L)
 
-**I3. Plain-data public types.** *(Must)*
-Ids are integers and strings, enums have stable values, and payloads can be `prime::value` (S2). A C wrapper is a thin layer.
+**L1. Sending.** *(Must)*
+Every package published on a shared carrier is published locally as today and also sent to the network. Whether a package is shared is decided only by its carrier. The return value of `forward` and `dispatch` describes local delivery only.
 
-**I4. Configuration.** *(Must)*
-The sharing module has one configuration struct with documented defaults for queue sizes, limits, encoding, discovery and heartbeat timings, and timeouts. It holds no network addresses or secrets; those belong to the transport and the authenticator. It is checked at start, and an invalid configuration is reported, not used.
+**L2. Receiving.** *(Must)*
+For each frame, a store checks the prefix, verifies the authentication code if the transport has an authenticator, decodes within limits, and drops it if it came from this node, was already seen, is for a carrier not shared here, or has no codec. Otherwise it is dispatched into the local carrier with its original header. Nothing is sent back to the sender.
 
-**I5. Clean shutdown.** *(Must)*
-Stopping sharing either flushes or discards the outgoing queue, as chosen. No callback runs after the last transport is unregistered. Destroying the notification instance while transports are still registered is safe, and a transport that outlives its notification instance is never called back.
+**L3. Order.** *(Must)*
+Packages from one origin on one carrier keep their publish order if the transport delivers in order. Across origins, history order is timestamp order.
 
-**I6. Versioning and compatibility.** *(Should)*
-The libraries use semantic versioning. The frame format has its own version (S3). A receiver reads frames from senders one format version older than its own.
+**L4. Hybrid logical clock.** *(Must)*
+On shared carriers, a node never stamps a package earlier than the newest timestamp it has seen on that carrier, so a reply always sorts after the package it answers, even when clocks disagree.
 
-### 6.9 Observability (O)
+**L5. Offline queue.** *(Must)*
+While the transport is closed, or a carrier is still synchronising, shared publishes are delivered locally and queued for the network, then sent in order. The queue is bounded; when full, the oldest is dropped and reported. Before a transport is registered, nothing is queued.
 
-**O1. Local events.** *(Must)* See L10.
+**L6. Events.** *(Must)*
+Prime publishes sharing events on the local carrier `prime.status`: transport opened, closed and error; discovery started and finished; peers joining, leaving and dropping; synchronisation started and finished per carrier; packages dropped with the reason; send failures; offline queue full. Events never contain authenticator secrets.
 
-### 6.10 Build, platforms and performance (B)
+**L7. Bounded queues.** *(Must)*
+Every sharing queue is bounded by the transport's settings.
 
-**B1. Builds and platforms.** *(Must)*
-`prime_core` and `prime_notification` build as static libraries (shared optional) through CMake, with presets or toolchain notes for each target:
-- macOS (universal arm64 and x86_64)
-- Linux (x86_64, arm64)
-- Windows (MSVC x64)
-- iOS (arm64 device and simulator, as an XCFramework or static libraries)
-- Android (arm64-v8a, x86_64)
+### 6.5 Start-up and presence (D)
 
-**B2. Optional module.** *(Must)*
-Sharing is built into `prime_notification` by default and costs nothing until a transport is registered (P1). A CMake option (`PRIME_NETWORKING`, on by default) leaves it out entirely; `transport_register` then reports that sharing is unavailable. The reference TCP transport is a separate optional target.
+**D1. `prime.link`.** *(Must)*
+An internal shared carrier used only by Prime for discovery, synchronisation requests and replies, heartbeats and leaving. Its frames go through the same transport and authenticator as any other.
 
-**B3. Performance targets.** *(Must)*
-Measured by an included benchmark: at least 10,000 small shared packages (256 bytes or less) a second between two stores over loopback on a current desktop, and less than 1 ms of added latency at p99 over loopback.
+**D2. Discovery.** *(Must)*
+When the transport opens, the store announces itself with its node id and start time; every store that hears it replies. Discovery ends after the configured window. If nobody replies, the store is first.
 
-**B4. No regression for local use.** *(Must)*
-The existing notification benchmarks may get no more than 2% slower with the core additions in place and sharing unused (P1).
+**D3. Source of truth.** *(Must)*
+For each shared carrier, the oldest store that shares it (earliest start time, then node id).
 
-### 6.11 Verification (V)
+**D4. Carrier synchronisation.** *(Must)*
+After discovery, and whenever a carrier is registered as shared later, each shared carrier asks the oldest peer for current values newer than the newest it holds. A peer that doesn't share the carrier says so, and the carrier asks the next oldest; if none shares it, the carrier is synchronised with nothing. Replies are ordinary packages on the carrier with their original headers, marked as replies for the requester; other stores ignore them. The carrier's own publishes are queued until it is synchronised.
 
-**V1. Tests.** *(Must)*
-Catch2 tests, like the rest of Prime, covering:
-- two and three stores sharing over loopback
-- carriers local by default, and only shared carriers sending and accepting
-- with no authenticator, every frame the transport delivers accepted
-- the HMAC authenticator: frames with the right token accepted, a wrong token or altered contents dropped, the token never present in a frame
-- connection state driven only by the transport's `opened` and `closed`, and transport calls from other threads
-- duplicates dropped, and a node never accepting its own packages
-- history in timestamp order, tie-breaking, late arrivals and `history_last` converging across stores when packages arrive in different orders
-- topic removal shared and applied in timestamp order
-- offline queue, suspend and resume
-- decode limits and unknown encodings
-- JSON and CBOR frames received by the same store, and lossless round trips through both
-- authenticator secrets never appearing in logs or events
-- start-up: first store, joining store, reconnecting store and restarted store
-- carrier synchronisation from the oldest store, falling back to the next oldest when it doesn't share the carrier or drops, and removal markers synchronised
-- a carrier registered as shared after discovery synchronising on its own
-- a carrier's shared publishes held until it is synchronised, and packages received during synchronisation merged
-- peer list, leave announcements, heartbeats and dropped peers
+**D5. Peer list.** *(Must)*
+`peer_list()` returns the stores currently known: node id, start time, last heard. Changes raise events. It is informative only.
 
-**V3. Sanitizers in CI.** *(Should)*
-Thread, address and undefined-behaviour sanitizer builds run on the test suite.
+**D6. Heartbeats and leaving.** *(Must)*
+Each store sends a heartbeat at the configured interval. A peer not heard from within the timeout is dropped. A store announces leaving when its transport is unregistered.
 
-**V5. Examples and guides.** *(Must)*
-Examples: a two-store basic example, a start-up example with a late joiner, an offline and reconnect example and a throughput example. Guides: a networking user guide in the style of the notification guide, including a basic transport and a basic authenticator with how to make each more secure, and a section on taking delivery on the application's own thread.
+**D7. Reconnecting and restarting.** *(Must)*
+When the transport reopens, discovery and synchronisation run again from the newest values held. Stores have no saved state, so a restarted store starts empty and synchronises like a new one.
 
----
+**D8. Documented limit.** *(Must)*
+Synchronisation is one way. Changes made only in a group of stores that worked apart from the oldest store are not pulled into it. The user guide states this.
 
-## 6A. Deferred to a later version
+### 6.6 Integration (I)
 
-These were considered and are not part of version 1. The version 1 design must not prevent them.
+**I1. Threading.** *(Must)*
+Sharing runs on Prime's own threads. Receivers run on Prime's threads as today. The user guide shows applications whose UI or engine must be touched on one thread how to pass packages to it.
 
-- Polled carriers and polled sharing. Removed rather than deferred: applications hand packages to their own thread themselves (I1).
-- Public carrier taps. Removed, not deferred: they aren't needed. Prime watches shared carriers with its own internal hook.
-- History queries by time (`history_since`).
-- Reporting receiver exceptions as events.
-- Export and import of history, and a journal.
-- Application-defined frame encodings beyond CBOR and JSON.
-- Payload schema evolution helpers, and compression.
-- Splitting large payloads into several frames.
-- Ephemeral (shared but never stored) topics.
-- Several transports at once, and a reference TCP transport.
-- HMAC authenticator freshness window and token change-over.
-- Per-package accept callback, and end-to-end payload encryption helpers.
-- Memory ceilings beyond bounded queues, metrics and a diagnostic log hook.
-- Fuzzing, long soak tests and a WebAssembly build.
-- Two-way synchronisation.
+**I2. No exceptions.** *(Must)*
+New calls return `bool` and report details as events; nothing throws across the API.
 
-## 7. Out of scope
+**I3. Versioning.** *(Should)*
+The frame format carries a version; a receiver reads frames one format version older than its own.
 
-- Addressing application notifications to particular stores, acknowledgements and delivery reports (P4). The peer list (D7) is informative only.
-- Discovery, NAT traversal, relays and join flows. These belong to the application or the transport.
-- Setting up networking: connections, addresses, reconnection, encryption, key management and certificates. All of these belong to the application's transport (T1, A3). Prime's only security feature is the optional authenticator (A1, A2).
-- Language bindings and engine integrations. Prime keeps them thin (I2, I3) but doesn't ship them.
-- Domain rules such as ownership, roles and visibility. Applications express them with separate carriers.
-- Merging concurrent edits inside one value (CRDT or OT). Prime keeps every package in timestamp order, and anything beyond that is the application's.
-- File and storage locations.
+### 6.7 Build and performance (B)
 
-## 8. Decisions and open questions
+**B1. Platforms.** *(Must)*
+`prime_core` and `prime_notification` build with CMake for macOS, Linux, Windows, iOS and Android, as today.
 
-### 8.1 Decisions
+**B2. Optional sharing.** *(Must)*
+Sharing is built into `prime_notification` and costs nothing until a transport is registered. A CMake option, `PRIME_NETWORKING`, leaves it out; `transport_register` then returns false.
 
-1. **Wire format.** The encoding is selectable (S10). JSON and CBOR ship in version 1, both written without dependencies, with CBOR as the default and JSON for logs and debugging. BSON was rejected because it is larger than JSON for small messages and rarely used outside MongoDB. Protobuf was rejected as a Prime format because it needs schemas and a third-party dependency; applications can still send protobuf payloads through their own codecs (S1). Encryption is separate from the format and belongs to the transport (A3, P9).
-2. **Ordering.** There is no host and no sequence numbers. Packages from one origin on one carrier keep their order (L5), and every store keeps history in timestamp order (N6), so current values converge without coordination (P7). Concurrent packages on one topic are all stored, in timestamp order.
-3. **`prime::value` lives in `prime_core`** (S2), so it can be used without sharing, and it doesn't depend on networking.
-4. **Header metadata is strings only** (N2).
-5. **What is shared.** A carrier filter chain and per-carrier token lists were considered and dropped. A carrier is shared when registered with the shared flag, off by default (L2).
-6. **Senders don't know their receivers** (P4). There is no host, no membership and no replies. Protecting shared packages on the network is the application's or transport's responsibility (P9, A4).
-7. **Timestamps come from a pluggable `prime::timestamper`** in `prime_core` (N12). The default uses today's system clock calls; applications can register their own.
-8. **`forward` and `dispatch` keep returning `bool`**, which describes local delivery only (L2).
-9. **Hybrid logical clock.** Prime applies it on top of the registered timestamper for shared carriers, on by default and switchable per carrier (L7).
-10. **Late arrivals are delivered by default**, marked with a `late` header flag, inserted into history at their place in time, and never made `history_last`. A carrier option limits them to history only (L6).
-11. **Topic removal follows timestamp order.** An update older than a removal stays hidden even if it arrives later (N10).
-12. **Start-up protocol.** Discovery is per store; synchronisation is per carrier, with each shared carrier requesting its own current values by a datagram on `prime.link` (D3 to D6). P4 is narrowed accordingly: only this protocol knows which stores exist (D2).
-13. **The oldest store is the source of truth** for each carrier it shares (D5, D6).
-14. **A peer list is available through the API** (D7).
-15. **Stores announce leaving and send heartbeats**, so peers that drop unexpectedly are detected (D8).
-16. **No saved state for now.** A restarted store starts empty and synchronises (D10).
-17. **The carrier alone decides what is shared** (L2). There is no per-publish share flag.
-18. **Two-way synchronisation is Later** (D11).
-19. **The application sets up networking, and services register alike.** Prime defines `prime::transport` in `prime_core`; the application's transport connects, encrypts and reports connection state. Registering a transport with the notification instance turns sharing on, exactly as a timestamper is registered (T1, L3). There is no separate link object, no network token in Prime's core API and no encryption hook.
-20. **Authentication is an optional pluggable service** (A1), with no default. Prime ships an HMAC authenticator built from a token, using PBKDF2 key derivation and a 16-byte code (A2).
+**B3. Throughput.** *(Must)*
+At least 10,000 small shared packages a second between two stores over loopback on a desktop, with under 1 ms added latency at p99.
 
-### 8.2 Open questions
+**B4. No local regression.** *(Must)*
+Existing notification benchmarks get no more than 2% slower when no transport is registered.
 
-None at present.
+### 6.8 Verification (V)
+
+**V1. Unit tests.** *(Must)*
+Catch2 tests for every requirement above, including: two and three stores sharing; local carriers never leaving; authentication accepted and rejected; duplicates and own packages dropped; timestamp order, late arrivals and convergence; the hybrid clock; the offline queue; decode limits; CBOR and JSON frames; transport lifetime; discovery, synchronisation from the oldest store with fallback, heartbeats and the peer list; reconnect and restart.
+
+**V2. Sanitizers.** *(Should)*
+The suite runs under address, undefined-behaviour and thread sanitizers.
+
+**V3. Examples and guides.** *(Must)*
+Examples in the style of the existing ones (basic sharing, a late joiner, reconnecting, authentication, performance). A networking user guide covering the API, a basic transport and a basic authenticator with how to make each more secure, and taking delivery on the application's own thread. The notification guide updated for the changes in 6.1.
 
 ---
 
-## Appendix A. Findings in the current code that affect the design
+## 7. Deferred and removed
 
-- `pkg_header::type_` is a `std::type_index` from `typeid`, which depends on RTTI and can't be serialized (N8).
-- `carrier::forward` delivers at once, while earlier `dispatch` packages may still be queued, so receivers can see packages out of publish order (N9).
-- History is appended in delivery order. Keeping it in timestamp order (N6) changes `carrier::forward` and the dispatch thread, which both append to the end of the list today.
-- `carrier::forward` holds the carrier mutex while calling receivers, so sharing code must never `forward` on the same carrier.
-- Receiver exceptions are caught and dropped silently.
-- Timestamps are formatted wall-clock strings (N1, N12).
-- A dispatched package is written to history when it is delivered, so `history_last` lags behind queued dispatches. That is acceptable, but it should be written down.
-- Found while preparing the design, and fixed before new work (design section 2): `<format>`, a C++20 header, is included though Prime targets C++17; a dispatched package can be lost when the carrier lock is busy; a throwing receiver stops later receivers from being called; template `forward` and `dispatch` look up carriers without the lock; and a receiver that unbinds itself during delivery deadlocks.
+**Removed** (not planned): polled carriers and polled sharing; public carrier taps; a `topic_remove` call (empty packages do the job, N8); public `forward`/`dispatch` of a whole package (internal only); suspend and resume calls (the transport closing and opening does the job, T6); per-carrier switches for late delivery and the hybrid clock; result-code enums.
+
+**Deferred** (possible later): header metadata; history queries by time; export and import; custom frame encodings; schema evolution helpers and compression; splitting large payloads; ephemeral topics; several transports at once and a reference TCP transport; HMAC freshness window and token change-over; metrics and a log hook; fuzzing, soak tests and WebAssembly; two-way synchronisation.
+
+## 8. Out of scope
+
+- Addressing application notifications to particular stores, acknowledgements and delivery reports.
+- Connections, addresses, discovery of hosts on a network, NAT traversal, relays, encryption, keys and certificates: all belong to the application's transport.
+- Language bindings and engine integrations.
+- Domain rules such as ownership and roles; applications express them with separate carriers.
+- Merging concurrent edits inside one value.
+
+## 9. Decisions
+
+1. Frame encoding is CBOR or JSON, chosen in the transport's settings; BSON and protobuf were rejected (size; schema and dependency).
+2. No host and no sequence numbers: per-origin order plus timestamp order.
+3. `prime::value` lives in `prime_core`.
+4. A carrier decides whether it is shared; there is no per-publish flag.
+5. Senders don't know their receivers; only the start-up protocol knows which stores exist.
+6. Time comes from a pluggable timestamper.
+7. A hybrid logical clock always applies on shared carriers.
+8. Late arrivals are always delivered, flagged `late`.
+9. Start-up: discovery per store, synchronisation per carrier from the oldest store.
+10. The application sets up networking; settings and the optional authenticator belong to the transport.
+11. Prime ships `hmac_authenticator` as its ready-made authenticator.
+12. New calls return `bool`; details go out as events.
+
+---
+
+## Appendix A. Findings in the current code
+
+- `pkg_header::type_` uses RTTI (N2).
+- A `forward` can be delivered ahead of earlier `dispatch` calls on the same carrier (N7).
+- History is appended in arrival order (N4).
+- Timestamps are formatted strings only (N1, N6).
+- `prime_notification.h` includes `<format>`, a C++20 header, though Prime targets C++17.
+- `notification::thread_entry` can lose a dispatched package when the carrier lock is busy.
+- `topic::notify` stops calling receivers after one throws, contrary to the user guide.
+- Template `forward` and `dispatch` look up carriers without the lock and always return `true`.
+- `topic::notify` holds its lock while calling receivers, so a receiver unbinding itself deadlocks.
