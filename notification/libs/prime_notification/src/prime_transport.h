@@ -23,6 +23,7 @@
 #include <atomic>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace prime
 {
@@ -49,6 +50,10 @@ class delivery_target
     virtual bool deliver_queued ( const package &pkg ) = 0;
     /// @brief True if the carrier exists and is registered as shared
     virtual bool carrier_shared ( const std::string &car ) = 0;
+    /// @brief Names of the carriers registered as shared
+    virtual std::vector<std::string> shared_carriers () = 0;
+    /// @brief Last package in the history of every topic on a carrier (empty if it has none)
+    virtual package_list history_last ( const std::string &car ) = 0;
     /// @brief Current time from the registered timestamper, in microseconds since the Unix epoch
     virtual uint64_t now_us () = 0;
     /// @brief Publish an event on the local prime.status carrier

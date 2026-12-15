@@ -76,6 +76,7 @@ target_sources(prime_notification_unit_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/unit_tests/prime_notification_test.cpp   # main Catch2 tests
     ${CMAKE_CURRENT_SOURCE_DIR}/unit_tests/prime_notification_ext_test.cpp   # header, timestamper and ordering tests
     ${CMAKE_CURRENT_SOURCE_DIR}/unit_tests/prime_network_test.cpp   # frames and sharing between stores
+    ${CMAKE_CURRENT_SOURCE_DIR}/unit_tests/prime_network_startup_test.cpp   # discovery, synchronisation and peers
 )
 
 target_link_libraries(prime_notification_unit_tests PRIVATE

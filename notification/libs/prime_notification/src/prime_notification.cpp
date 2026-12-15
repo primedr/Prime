@@ -380,6 +380,22 @@ std::optional<package> notification::history_last
 }
 
 ///-----------------------------------------------------------------------------
+/// Also what a remote transport offers peers synchronising this carrier, so it
+/// may be called from the sharing thread: the carrier lock is taken.
+///
+package_list notification::history_last
+(
+    const std::string &car      ///< carrier name
+)
+{
+    std::lock_guard<std::recursive_mutex> block(*carrier_mtx);
+
+    carrier_map::iterator ritr = carriers->find(car);
+
+    return ritr != carriers->end() ? ritr->second->history_last() : package_list();
+}
+
+///-----------------------------------------------------------------------------
 ///
 package_list notification::history_list
 (
@@ -662,6 +678,24 @@ bool notification::carrier_shared
     auto ritr = carriers->find(car);
 
     return ritr != carriers->end() && ritr->second->options().shared;
+}
+
+///-----------------------------------------------------------------------------
+///
+std::vector<std::string> notification::shared_carriers
+()
+{
+    std::lock_guard<std::recursive_mutex> block(*carrier_mtx);
+
+    std::vector<std::string> names;
+
+    for ( const auto &entry : *carriers )
+    {
+        if ( entry.second->options().shared )
+            names.push_back(entry.first);
+    }
+
+    return names;
 }
 
 ///-----------------------------------------------------------------------------

@@ -1,6 +1,6 @@
 # Prime networking: implementation plan
 
-Draft for review · Revision 4 · Dec 15, 2026
+Draft for review · Revision 5 · Dec 15, 2026
 
 This plan orders the work for `Prime_networking_design.md` (revision 3) on the `feature/networking` branch. Design sections are given as §n, requirement ids in brackets.
 
@@ -126,9 +126,16 @@ Until phase 4, every shared carrier counts as synchronised once the transport op
 | 4.1 | `prime.link` carrier, topics and payloads. | §7 | D1 |
 | 4.2 | Initial discovery window, then continuous discovery; a peer found later re-triggers synchronisation for carriers that found no one. | §7 | D2 |
 | 4.3 | Peer table, `remote_transport::peers()`, heartbeats, timeouts, `leave`, events. | §7 | D5, D6 |
-| 4.4 | Per-carrier synchronisation: oldest first, `sync_not_shared`, timeouts, fallback; publishes queued until synchronised. | §7 | D3, D4 |
+| 4.4 | Per-carrier synchronisation: oldest first, `sync_unavailable`, timeouts, fallback; publishes queued until synchronised. | §7 | D3, D4 |
 | 4.5 | Serving synchronisation requests. | §7 | D4 |
 | 4.6 | Carriers shared later synchronise on their own; reopening repeats discovery and synchronisation. | §7 | D4, D7 |
+
+**Status (Dec 15):** implemented, not yet committed.
+- `delivery_target` gained `shared_carriers()` and `history_last(car)`; peers are served from history (each topic's last entry), and a carrier without history has nothing to offer (design §7). `history_last(car)` is also public on `notification` and `carrier`.
+- Synchronisation requests carry the newest timestamp held per topic instead of one `since` value (design §7, "Why per topic"); requirement D4 reworded to match.
+- Receiving now checks addressing and "not shared" before duplicates (design §5.3), fixing a sync reply being dropped as a duplicate of a package refused earlier.
+- Test helpers moved to `notification/unit_tests/prime_network_test_helpers.h` (probe transport that separates data frames from `prime.link` messages, fast start-up timings, stores that report when synchronised).
+- Found E8 (design §2): receivers derived from `receiver` can be called after their members are destroyed. Test receivers unbind first; the library question is open.
 
 **Tests** (new `notification/unit_tests/prime_network_startup_test.cpp`):
 - First store: no replies; ready after the window.
@@ -238,13 +245,13 @@ Each new example is also registered with CTest. The phase ends with every unit t
    - read current values with `history_last` each frame;
    - a receiver that pushes packages into a `prime::queue`, drained by the main loop;
    - the framework's own "run on the main thread" call (Godot `call_deferred`, Qt queued connections, Apple `dispatch_async` to the main queue, Win32 `PostMessage`).
-9. **Start-up:** discovery, the oldest store as source of truth, carrier synchronisation, `remote_transport::peers()`, heartbeats, leaving, reconnecting; the one-way limit.
+9. **Start-up:** discovery, the oldest store as source of truth, carrier synchronisation (per topic), `remote_transport::peers()`, heartbeats, leaving, reconnecting; publishes held until a carrier is synchronised; the one-way limit and the request-size limit for carriers with very many topics.
 10. **Events:** `prime.status` topics and payloads.
 11. **Troubleshooting:** each drop reason and what to check.
 
 ### 6.2 Other documents
 
-- `Prime_Notification_User_Guide.md`: `carrier_options`, timestamp-ordered history and `late`, new header fields, the timestamper, the delivery-order rule, the corrected statement about throwing receivers.
+- `Prime_Notification_User_Guide.md`: `carrier_options`, timestamp-ordered history and `late`, new header fields, the timestamper, the delivery-order rule, the corrected statement about throwing receivers, and the rule from E8: a class derived from `receiver` calls `unbind_all()` first in its own destructor.
 - New `core/docs/Prime_Value_User_Guide.md`: `prime::value`, CBOR, JSON, limits, codecs.
 - `README.md`: new components, the `PRIME_NETWORKING` option, links to the guides.
 - `CHANGELOG.md`: an Unreleased section with the additions, the E1–E4 fixes and the `pkg_header::type` change.

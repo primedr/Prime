@@ -108,6 +108,8 @@ class notification : private delivery_target
     void history_limit ( const std::string &car, size_t limit );
     /// @brief Retrieve the last entry in the history for the given topic
     std::optional<package> history_last ( const std::string &car, const std::string &top );
+    /// @brief Retrieve the last entry in the history of every topic on the given carrier
+    package_list history_last ( const std::string &car ) override;
     /// @brief Retrieve the entire entry list in the history for the given topic
     package_list history_list ( const std::string &car, const std::string &top );
     /// @brief Clear all the topic histories for the all carriers
@@ -160,6 +162,8 @@ class notification : private delivery_target
     bool deliver_queued ( const package &pkg ) override;
     /// @brief True if the carrier exists and is registered as shared
     bool carrier_shared ( const std::string &car ) override;
+    /// @brief Names of the carriers registered as shared
+    std::vector<std::string> shared_carriers () override;
     /// @brief Current time from the timestamper, without issuing a timestamp
     uint64_t now_us () override;
     /// @brief Publish a sharing event on the local prime.status carrier

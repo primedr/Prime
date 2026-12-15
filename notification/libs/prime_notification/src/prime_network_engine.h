@@ -19,6 +19,7 @@
 
 #include "prime_frame.h"
 #include "prime_package.h"
+#include "prime_remote_transport.h"
 #include "prime_services.h"
 #include "prime_transport.h"
 #include "prime_value.h"
@@ -38,8 +39,6 @@
 namespace prime
 {
 
-class remote_transport;
-
 namespace detail
 {
 
@@ -48,9 +47,17 @@ namespace detail
 ///
 /// Created when a remote transport is attached and stopped when it is detached.
 /// It runs one thread. Transport reports only queue work and wake that thread;
-/// everything else (encoding, sending, decoding, delivering, events) happens on
-/// it. The engine's own lock is only held for queue operations, never while
-/// calling the delivery target or the transport.
+/// everything else (encoding, sending, decoding, delivering, the start-up
+/// protocol on prime.link, events) happens on it. The engine's own lock is only
+/// held for queue operations, never while calling the delivery target or the
+/// transport.
+///
+/// Start-up protocol: when the transport opens, the engine announces itself and
+/// collects peers for the discovery window, then synchronises every shared
+/// carrier from the oldest peer that has values for it. A carrier's own publishes are
+/// held until it is synchronised. Discovery continues afterwards: peers are
+/// added whenever they are heard from, dropped when silent, removed when they
+/// leave.
 ///
 class network_engine
 {
@@ -74,6 +81,8 @@ class network_engine
 
     /// @brief This node's id
     const std::string& node_id () const noexcept;
+    /// @brief Other stores currently known
+    std::vector<peer_info> peers () const;
 
     /// @brief Stamp a package being published locally on a shared carrier: origin and hybrid logical clock
     void stamp ( pkg_header &hdr );
@@ -92,12 +101,55 @@ class network_engine
     private:
     //-------------------------------------------------------------------------
 
+    /// @brief Where a shared carrier is in its synchronisation
+    enum class sync_step : uint8_t
+    {
+        WAITING,        ///< waiting for discovery to finish (or the transport to open)
+        SYNCING,        ///< asked a peer, waiting for its answer
+        DONE            ///< synchronised; publishes are sent as they happen
+    };
+
+    /// @brief Synchronisation state of one shared carrier
+    struct sync_state
+    {
+        sync_step                step     = sync_step::WAITING;    ///< current step
+        std::vector<std::string> sources;                           ///< peers to ask, oldest first
+        size_t                   next     = 0;                      ///< next peer in sources to ask
+        std::string              from;                              ///< peer asked (or synchronised from)
+        uint64_t                 deadline = 0;                      ///< when to give up on the peer asked
+        int64_t                  received = 0;                      ///< values the peer sent
+        bool                     found_none = false;                ///< finished without any peer serving it
+        std::deque<package>      pending;                           ///< publishes held until synchronised
+    };
+
     /// @brief Engine thread
     void thread_entry ();
+    /// @brief Track carriers registered or unregistered as shared
+    void refresh_carriers ();
+    /// @brief Run the start-up protocol's timers: discovery, synchronisation, heartbeats, peer timeouts
+    void tick ( bool is_open, uint64_t now );
+    /// @brief Send a publish now, or hold it until its carrier is synchronised
+    void route ( package pkg );
+    /// @brief Handle a prime.link message addressed to this node (or to everyone)
+    void handle_link ( const package &pkg, uint64_t now );
+    /// @brief Add or refresh a peer; a new peer found after discovery restarts carriers that found no one
+    void note_peer ( const std::string &node, uint64_t start, uint64_t now );
+    /// @brief Remove a peer, with the given event; carriers waiting on it ask the next peer
+    void remove_peer ( const std::string &node, const char *event, uint64_t now );
+    /// @brief Start synchronising a carrier from the peers known now
+    void begin_sync ( const std::string &car, sync_state &st, uint64_t now );
+    /// @brief Ask the next peer, or finish if there is none
+    void ask_next ( const std::string &car, sync_state &st, uint64_t now );
+    /// @brief Mark a carrier synchronised and send its held publishes
+    void finish_sync ( const std::string &car, sync_state &st );
+    /// @brief Answer a peer's synchronisation request
+    void serve_sync ( const std::string &requester, const value &request );
+    /// @brief Send a prime.link message, to one node or (with to empty) to everyone
+    void send_link ( const std::string &topic, value payload, const std::string &to = std::string() );
     /// @brief Decode and deliver one received frame
     void handle_frame ( const std::vector<uint8_t> &bytes );
-    /// @brief Encode, sign and send one package; false if the transport refused it
-    bool send_package ( const package &pkg );
+    /// @brief Encode, sign and send one package, optionally addressed and flagged; false if the transport refused it
+    bool send_package ( const package &pkg, const std::string &to = std::string(), uint8_t flags = 0 );
     /// @brief Send queued packages in order while the transport accepts them
     void flush_offline ();
     /// @brief Add a package to the offline queue, dropping the oldest if full
@@ -118,6 +170,12 @@ class network_engine
     std::shared_ptr<prime::authenticator>    auth_;         ///< transport's authenticator, or null
     transport_settings                       settings_;     ///< settings read at registration
     std::string                              node_id_;      ///< this node's id
+    uint64_t                                 start_us_;     ///< when sharing started (peers compare these to find the oldest)
+    uint64_t                                 link_run_;     ///< run number for prime.link messages
+    uint64_t                                 link_id_ = 0;  ///< last prime.link message number
+
+    mutable std::mutex                       peers_mutex_;  ///< protects peers_
+    std::map<std::string, peer_info>         peers_;        ///< other stores, by node id
 
     std::thread                              thread_;       ///< engine thread
     std::mutex                               mutex_;        ///< protects the members below
@@ -136,6 +194,12 @@ class network_engine
     std::deque<package>                      offline_;      ///< packages held while they can't be sent
     std::map<package_key, uint64_t>          seen_;         ///< package ids seen, with when they were first seen
     uint64_t                                 last_prune_ = 0;   ///< when seen_ was last pruned
+    bool                                     was_open_     = false; ///< transport was open at the last tick
+    bool                                     discovering_  = false; ///< in the initial discovery window
+    uint64_t                                 discovery_end_ = 0;    ///< when the initial discovery window ends
+    uint64_t                                 last_heartbeat_ = 0;   ///< when the last heartbeat was sent
+    uint64_t                                 last_refresh_ = 0;     ///< when shared carriers were last listed
+    std::map<std::string, sync_state>        syncs_;        ///< synchronisation state per shared carrier
 };
 
 }

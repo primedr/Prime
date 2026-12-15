@@ -32,106 +32,16 @@
 #include "prime_loopback.h"
 #include "prime_frame.h"
 #include "prime_hmac_authenticator.h"
+#include "prime_network_test_helpers.h"
 
 using namespace prime;
+using namespace net_test;
 
 #if PRIME_NETWORKING
 
 // ────────────────────────────────────────────────────────────────────────────────
 // Helpers
 // ────────────────────────────────────────────────────────────────────────────────
-
-template <typename Predicate>
-static bool wait_until(Predicate&& pred, std::chrono::milliseconds timeout = std::chrono::seconds(5))
-{
-    const auto start = std::chrono::steady_clock::now();
-    while (std::chrono::steady_clock::now() - start < timeout)
-    {
-        if (pred()) return true;
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    }
-    return false;
-}
-
-/// A remote transport the test drives by hand: frames sent are captured, frames can be injected
-class probe_transport : public remote_transport {
-public:
-    bool send(const uint8_t* data, size_t len) noexcept override {
-        std::lock_guard<std::mutex> lock(mtx);
-        if (!accept) return false;
-        sent.emplace_back(data, data + len);
-        return true;
-    }
-    size_t max_frame_size() const noexcept override { return 65536; }
-    bool   encrypted() const noexcept override { return false; }
-
-    void open()  { opened(); }
-    void close() { closed(); }
-    void inject(const std::vector<uint8_t>& frame) { received(frame.data(), frame.size()); }
-
-    size_t sent_count() { std::lock_guard<std::mutex> lock(mtx); return sent.size(); }
-
-    std::mutex mtx;
-    std::vector<std::vector<uint8_t>> sent;
-    bool accept = true;
-};
-
-/// Collects the payloads a receiver sees, with their late flags and origins
-struct inbox {
-    std::mutex mtx;
-    std::vector<int> values;
-    std::vector<bool> late;
-    std::vector<std::string> origins;
-
-    void operator()(const package& pkg) {
-        std::lock_guard<std::mutex> lock(mtx);
-        values.push_back(pkg.is_empty() ? -1 : pkg.content<int>());
-        late.push_back(pkg.header().has(pkg_flag::LATE));
-        origins.push_back(pkg.header().origin);
-    }
-    size_t count() { std::lock_guard<std::mutex> lock(mtx); return values.size(); }
-    std::vector<int> snapshot() { std::lock_guard<std::mutex> lock(mtx); return values; }
-};
-
-/// Counts prime.status events by topic, keeping the last payload of each
-struct status_log {
-    std::mutex mtx;
-    std::map<std::string, int> counts;
-    std::map<std::string, value> last;
-
-    void watch(notification& n, const std::string& topic) {
-        n.bind("prime.status", topic, make_handle([this, topic](const package& pkg) {
-            std::lock_guard<std::mutex> lock(mtx);
-            ++counts[topic];
-            last[topic] = pkg.content<value>();
-        }));
-    }
-    int count(const std::string& topic) { std::lock_guard<std::mutex> lock(mtx); return counts[topic]; }
-    std::string reason(const std::string& topic) {
-        std::lock_guard<std::mutex> lock(mtx);
-        const value* r = last[topic].find("reason");
-        return r ? r->as_string() : std::string();
-    }
-};
-
-/// Build a frame the way a remote store would send it
-static std::vector<uint8_t> make_frame(const std::string& car, const std::string& top, uint64_t ts, int payload,
-                                       const std::string& origin = "remote-node", uint64_t id = 1,
-                                       frame_encoding enc = frame_encoding::CBOR, authenticator* auth = nullptr)
-{
-    pkg_header hdr(timestamp_format(ts), delivery::DISPATCH, delivery::DISPATCH, top, car);
-    hdr.timestamp_us = ts;
-    hdr.origin = origin;
-    hdr.run = 77;
-    hdr.id = id;
-    package pkg(hdr, payload);
-
-    value env;
-    REQUIRE(detail::frame::envelope(pkg, std::string(), env));
-    std::vector<uint8_t> bytes;
-    REQUIRE(detail::frame::encode(env, enc, auth, bytes));
-    return bytes;
-}
 
 /// Encode a package and decode it again, as a receiving store would
 static detail::frame_status through_frame(const package& pkg, package& out, frame_encoding enc,
@@ -148,29 +58,6 @@ static detail::frame_status through_frame(const package& pkg, package& out, fram
     std::string to;
     return detail::frame::open(back, out, to);
 }
-
-/// A store with a shared "game" carrier keeping all history, joined to a hub
-struct store {
-    notification n;
-    std::shared_ptr<loopback_transport> net;
-    inbox received;
-
-    store(const std::shared_ptr<loopback_hub>& hub, const std::string& node_id,
-          frame_encoding enc = frame_encoding::CBOR, std::shared_ptr<authenticator> auth = nullptr) {
-        n.carrier_register("game", carrier_options{true});
-        n.carrier_register("ui");
-        n.history_active("game", true);
-        n.history_limit("game", 0);
-        n.bind("game", "t", make_handle(std::ref(received)));
-        net = hub->connect();
-        net->settings().node_id = node_id;
-        net->settings().encoding = enc;
-        net->authenticator(std::move(auth));
-        REQUIRE(n.transport_register(net));
-        net->open();
-    }
-    ~store() { n.transport_unregister(net); }
-};
 
 struct unregistered_payload { int v = 0; };
 
@@ -346,7 +233,7 @@ TEST_CASE("Transport registration", "[network][register]") {
         notification n;
         n.carrier_register("game", carrier_options{true});
         inbox got;
-        n.bind("game", "t", make_handle(std::ref(got)));
+        n.bind("game", "t", make_handle(&inbox::on, got));
         n.forward("game", "t", 1);
         REQUIRE(got.count() == 1);
         REQUIRE(got.origins[0].empty());
@@ -364,7 +251,7 @@ TEST_CASE("Transport registration", "[network][register]") {
         notification n;
         n.carrier_register("game", carrier_options{true});
         inbox got;
-        n.bind("game", "t", make_handle(std::ref(got)));
+        n.bind("game", "t", make_handle(&inbox::on, got));
         auto t = std::make_shared<probe_transport>();
         REQUIRE(n.transport_register(t));
         t->open();
@@ -422,7 +309,7 @@ TEST_CASE("Transports carry every publish", "[network][transport]") {
         notification n;
         n.carrier_register("game");
         inbox got;
-        n.bind("game", "t", make_handle(std::ref(got)));
+        n.bind("game", "t", make_handle(&inbox::on, got));
 
         auto t = std::make_shared<counting_transport>();
         REQUIRE(n.transport_register(t));
@@ -495,7 +382,7 @@ TEST_CASE("Sharing between stores", "[network][share]") {
         auto hub = loopback_hub::create();
         store a(hub, "node-a"), b(hub, "node-b");
         inbox ui;
-        b.n.bind("ui", "x", make_handle(std::ref(ui)));
+        b.n.bind("ui", "x", make_handle(&inbox::on, ui));
 
         a.n.forward("game", "t", 17);
         a.n.forward("ui", "x", 99);
@@ -549,7 +436,7 @@ TEST_CASE("Sharing between stores", "[network][share]") {
         notification lone;
         lone.carrier_register("game");                     // registered, but local
         inbox got;
-        lone.bind("game", "t", make_handle(std::ref(got)));
+        lone.bind("game", "t", make_handle(&inbox::on, got));
         status_log events;
         events.watch(lone, "dropped");
         auto t = hub->connect();
@@ -662,7 +549,7 @@ TEST_CASE("Ordering across stores", "[network][order]") {
         n.carrier_register("game", carrier_options{true});
         n.history_active("game", true);
         inbox got;
-        n.bind("game", "t", make_handle(std::ref(got)));
+        n.bind("game", "t", make_handle(&inbox::on, got));
         auto t = std::make_shared<probe_transport>();
         REQUIRE(n.transport_register(t));
         t->open();
@@ -736,6 +623,7 @@ TEST_CASE("Offline queue", "[network][offline]") {
     SECTION("publishes while closed are sent in order once reopened") {
         auto hub = loopback_hub::create();
         store a(hub, "node-a"), b(hub, "node-b");
+        REQUIRE(all_synced(a, b));
 
         a.net->close();
         for (int i = 1; i <= 5; ++i)
@@ -788,12 +676,8 @@ TEST_CASE("Offline queue", "[network][offline]") {
 
         // The three newest were kept
         std::vector<int> sent;
-        for (const auto& bytes : t->sent) {
-            value env; package pkg; std::string to;
-            REQUIRE(detail::frame::decode(bytes.data(), bytes.size(), nullptr, {}, env) == detail::frame_status::OK);
-            REQUIRE(detail::frame::open(env, pkg, to) == detail::frame_status::OK);
+        for (const auto& pkg : t->sent_packages())
             sent.push_back(pkg.content<int>());
-        }
         REQUIRE(sent == std::vector<int>{3, 4, 5});
         n.transport_unregister(t);
     }
@@ -803,8 +687,11 @@ TEST_CASE("Network faults", "[network][faults]") {
 
     SECTION("dropped and reordered frames cause no crash or corruption") {
         auto hub = loopback_hub::create(true);
-        hub->set_faults(loopback_hub::faults{0, 0.1, 0.1, 0.3});
         store a(hub, "node-a"), b(hub, "node-b");
+
+        // Start up on a clean network (a deterministic hub delivers only when asked)
+        REQUIRE(wait_until([&]{ hub->deliver_all(); return a.synced() && b.synced(); }));
+        hub->set_faults(loopback_hub::faults{0, 0.1, 0.1, 0.3});
 
         for (int i = 0; i < 200; ++i)
             a.n.forward("game", "t", i);

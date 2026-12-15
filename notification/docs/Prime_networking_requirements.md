@@ -1,6 +1,6 @@
 # Prime networking: requirements
 
-Draft for review · Revision 10 · Dec 15, 2026
+Draft for review · Revision 11 · Dec 15, 2026
 
 The design that meets these requirements is `Prime_networking_design.md`, and the work is ordered in `Prime_networking_implementation_plan.md`. Appendix A lists findings in the current code that affect them.
 
@@ -202,7 +202,7 @@ After that, discovery continues in real time for as long as sharing runs. A stor
 For each shared carrier, the oldest store that shares it (earliest start time, then node id).
 
 **D4. Carrier synchronisation.** *(Must)*
-After discovery, and whenever a carrier is registered as shared later, each shared carrier asks the oldest peer for current values newer than the newest it holds. A peer that doesn't share the carrier says so, and the carrier asks the next oldest; if none shares it, the carrier is synchronised with nothing. Replies are ordinary packages on the carrier with their original headers, marked as replies for the requester; other stores ignore them. The carrier's own publishes are queued until it is synchronised.
+After discovery, and whenever a carrier is registered as shared later, each shared carrier asks the oldest peer for current values newer than those it holds, topic by topic (and for topics it doesn't hold). Values come from the peer's history. A peer with nothing to offer (it doesn't share the carrier, keeps no history for it, or holds no values yet) says so, and the carrier asks the next oldest; if none has anything, the carrier is synchronised with nothing. Replies are ordinary packages on the carrier with their original headers, marked as replies for the requester; other stores ignore them. The carrier's own publishes are queued until it is synchronised.
 
 **D5. Peer list.** *(Must)*
 `remote_transport::peers()` returns the stores currently known: node id, start time, last heard. Changes raise events. It is informative only.

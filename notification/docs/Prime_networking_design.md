@@ -1,6 +1,6 @@
 # Prime networking: design
 
-Draft for review · Revision 4 · Dec 15, 2026
+Draft for review · Revision 5 · Dec 15, 2026
 
 This design meets `Prime_networking_requirements.md` (revision 10). Requirement ids are in brackets. `Prime_networking_implementation_plan.md` orders the work.
 
@@ -73,6 +73,7 @@ struct carrier_options { bool shared = false; };
 | E5 | A receiver that unbinds itself during delivery deadlocks, because receivers are called with the carrier and topic locks held. | **Deferred.** Calling receivers outside the locks would let a callback run after its receiver was destroyed, which the locks currently prevent. A safe fix (deferred removal during delivery) is left for later; the guide documents the rule meanwhile. |
 | E6 | `notification::thread_shutdown` is a plain `bool` written by the destructor while the notification thread reads it (a data race found with the thread sanitizer). | Fixed in phase 2: `std::atomic<bool>`. |
 | E7 | Known, not yet fixed: a carrier thread holds its queue lock while calling receivers, so a receiver that registers or unregisters carriers can deadlock against the notification thread (reported by the thread sanitizer as a lock-order inversion; present before this work). | Deferred with E5: both need receivers to be called without holding carrier locks. |
+| E8 | Found in phase 4: `receiver`'s destructor unbinds, but C++ destroys a derived receiver's own members before the base destructor runs. Between the two, a carrier thread can still call the receiver and touch destroyed members (heap corruption seen in the network tests, confirmed with the thread sanitizer; present before this work). | **Open, for decision.** Meanwhile a derived receiver must call `unbind_all()` first in its own destructor; the tests do, and the guide will say so. A library fix would need receivers to unbind before their members go, which the base class alone can't do. |
 
 ## 3. Services (`prime_core`, `prime_services.h`)
 
@@ -146,6 +147,8 @@ public:
     virtual bool     deliver_now    ( const package &pkg ) = 0;    // into its carrier, in this thread
     virtual bool     deliver_queued ( const package &pkg ) = 0;    // through the dispatch queue
     virtual bool     carrier_shared ( const std::string &car ) = 0;
+    virtual std::vector<std::string> shared_carriers () = 0;       // names of the shared carriers
+    virtual package_list history_last ( const std::string &car ) = 0;            // last history entry of every topic
     virtual uint64_t now_us () = 0;                                // the registered timestamper
     virtual void     publish_status ( const std::string &topic, value details ) = 0;   // prime.status
 };
@@ -262,11 +265,14 @@ For each frame:
 1. check the prefix;
 2. verify the code, if the transport has an authenticator;
 3. decode within the limits;
-4. ignore it if the origin is this node; drop it if `(origin, run, id)` was seen within `dedupe_us`;
-5. `prime.link` frames go to the start-up protocol (section 7);
-6. drop it if the carrier isn't shared here, or it is a sync reply for another node;
-7. decode the payload by its wire name;
-8. update the carrier's `newest_seen` and dispatch the package with its original header.
+4. ignore it if the origin is this node, or it is addressed to another node (a sync reply or start-up message for someone else; its sender still counts as heard from);
+5. `prime.link` frames go to the start-up protocol (section 7), unless already seen;
+6. drop it if the carrier isn't shared here;
+7. drop it if `(origin, run, id)` was seen within `dedupe_us`;
+8. decode the payload by its wire name;
+9. update the carrier's `newest_seen` and dispatch the package with its original header.
+
+The order matters: a package is remembered as seen only once it is accepted, so one refused because its carrier wasn't shared yet is accepted when it comes again as a sync reply, and seeing another node's reply never hides this node's own.
 
 Each drop raises a `dropped` event with its reason. Nothing is sent back to the sender.
 
@@ -328,8 +334,8 @@ The envelope is a `prime::value` map: `o` origin, `r` run, `i` id, `t` timestamp
 | `discover_reply` | every store hearing it | `{node, start}`, to the requester |
 | `heartbeat` | every store, every `heartbeat_us` | `{node, start}` |
 | `leave` | a store unregistering its transport | `{node}` |
-| `sync_request` | a shared carrier | `{carrier, since}`, to one peer |
-| `sync_not_shared` | a peer without that carrier | `{carrier}`, to the requester |
+| `sync_request` | a shared carrier | `{carrier, held}`, to one peer; `held` maps each topic held to its newest timestamp |
+| `sync_unavailable` | a peer with nothing to offer (carrier not shared, no history, or no values yet) | `{carrier}`, to the requester |
 | `sync_complete` | the peer, after its replies | `{carrier, count}`, to the requester |
 
 **Discovery:** on `opened()`, send `discover` and collect peers for `discovery_window_us`, then start every shared carrier's synchronisation. Discovery then continues in real time: the store keeps answering `discover`, and adds any peer it hears from later (a late reply, a heartbeat, or a new store's `discover`), with a `peer_joined` event. When a peer is added after the initial window, every shared carrier that synchronised with no one starts synchronisation again with that peer. Peers not heard from within `peer_timeout_us` are dropped; `leave` removes one at once.
@@ -337,15 +343,25 @@ The envelope is a `prime::value` map: `o` origin, `r` run, `i` id, `t` timestamp
 **Synchronisation, per carrier:**
 
 ```
-since = newest timestamp held on the carrier (0 if none)
+held = { topic: newest timestamp held } for the carrier
 for each peer, oldest first (start time, then node id):
-    send sync_request{carrier, since}
-    wait for sync_complete, sync_not_shared, sync_timeout_us, or the peer leaving
+    send sync_request{carrier, held}
+    wait for sync_complete, sync_unavailable, sync_timeout_us, or the peer leaving
     stop at sync_complete
 mark synchronised; send the carrier's queued publishes; event sync_finished
 ```
 
-A peer serving a request sends each topic's current value newer than `since` as a normal package on that carrier, with its original header, flagged `sync_reply` and addressed to the requester, then `sync_complete`. A carrier registered as shared later synchronises on its own. When the transport reopens, discovery and synchronisation run again.
+A peer serving a request sends each topic's current value that is newer than the requester holds for that topic, or that it doesn't hold at all, as a normal package on that carrier, with its original header, flagged `sync_reply` and addressed to the requester, then `sync_complete{count}`. A carrier registered as shared later synchronises on its own (the engine checks the list of shared carriers at most every 100 ms). When the transport reopens, discovery and synchronisation run again.
+
+**Why per topic.** A single "newest timestamp held" for the whole carrier loses data: a store that published topic A at t=100 while offline would ask for nothing older than 100, and never receive a topic B the peer holds from t=50.
+
+**Values come from history.** History is kept in timestamp order, so each topic's last entry is its current value; a peer serves `history_last(carrier)`, the last entry of every topic (empty "gone" packages included). A carrier without history is a stream of events with no state, as it is locally: it has nothing to offer, so it answers `sync_unavailable` and the requester asks the next oldest peer. Only a peer holding values can help, so "not shared", "no history" and "nothing yet" are answered the same way. `notification::history_last(carrier)` is also public, alongside `history_last(carrier, topic)`.
+
+**Who serves.** A store answers requests whatever its own state, including while it is still synchronising itself.
+
+**Ordering.** On an ordered transport the values arrive before `sync_complete`. On an unordered one (UDP) some may arrive just after it; they are still delivered and merged by timestamp, only the carrier's held publishes may go out slightly earlier.
+
+**Limits.** A peer that doesn't answer within `sync_timeout_us` is passed over; if every peer is passed over or has nothing to offer, the carrier finishes "from no one" and tries again only when a new peer is found. The request carries one entry per topic, so a carrier with very many topics can exceed the transport's frame size; that limit is documented.
 
 ## 8. Loopback transport [T8]
 

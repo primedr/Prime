@@ -85,7 +85,8 @@ std::vector<peer_info> remote_transport::peers
 ()
 const
 {
-    return {};      // filled by the start-up protocol
+    std::lock_guard<std::mutex> lock(engine_mutex_);
+    return engine_ ? engine_->peers() : std::vector<peer_info>();
 }
 
 ///-----------------------------------------------------------------------------

@@ -85,6 +85,8 @@ class carrier
     inline void history_limit ( size_t limit );
     /// @brief Retrieve the last package in the history for the given topic
     std::optional<package> history_last ( const std::string &top ) const;
+    /// @brief Retrieve the last package in the history of every topic (empty if history is off)
+    package_list history_last () const;
     /// @brief Retrieve the package history list for the given topic
     package_list history_list ( const std::string &top, size_t cnt=1 ) const;
     /// @brief Clear all topic histories

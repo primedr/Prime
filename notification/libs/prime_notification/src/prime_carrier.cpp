@@ -370,6 +370,30 @@ const
 }
 
 ///-----------------------------------------------------------------------------
+/// History is kept in timestamp order, so each topic's last entry is its
+/// current value. This is what a shared carrier offers peers that synchronise
+/// from it; a carrier without history has nothing to offer.
+///
+package_list carrier::history_last
+()
+const
+{
+    std::lock_guard<std::mutex> lock(history_mutex);
+
+    package_list values;
+
+    for ( const auto &entry : dgram_history )
+    {
+        if ( !entry.second.empty() )
+        {
+            values.push_back(entry.second.back());
+        }
+    }
+
+    return values;
+}
+
+///-----------------------------------------------------------------------------
 ///
 void carrier::history_clear
 ()
