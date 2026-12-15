@@ -381,7 +381,7 @@ Examples: a two-store basic example, a start-up example with a late joiner, an o
 These were considered and are not part of version 1. The version 1 design must not prevent them.
 
 - Polled carriers and polled sharing. Removed rather than deferred: applications hand packages to their own thread themselves (I1).
-- Public carrier taps (prefix subscriptions); Prime uses its own internal mechanism for shared carriers.
+- Public carrier taps. Removed, not deferred: they aren't needed. Prime watches shared carriers with its own internal hook.
 - History queries by time (`history_since`).
 - Reporting receiver exceptions as events.
 - Export and import of history, and a journal.
