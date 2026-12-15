@@ -28,6 +28,9 @@
 #include <condition_variable>
 #include <vector>
 #include <utility>
+#include <atomic>
+#include <fstream>
+#include <string>
 
 namespace prime
 {

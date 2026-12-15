@@ -281,7 +281,7 @@ Examples in the style of the existing ones (basic sharing, a late joiner, reconn
 - A `forward` can be delivered ahead of earlier `dispatch` calls on the same carrier (N7).
 - History is appended in arrival order (N4).
 - Timestamps are formatted strings only (N1, N6).
-- `prime_notification.h` includes `<format>`, a C++20 header, though Prime targets C++17.
+- `prime_notification.h` includes `<format>`, a C++20 header, though Prime targets C++17; `prime_topic.h` and `prime_carrier.h` miss standard includes. The library doesn't build with GCC.
 - `notification::thread_entry` can lose a dispatched package when the carrier lock is busy.
 - `topic::notify` stops calling receivers after one throws, contrary to the user guide.
 - Template `forward` and `dispatch` look up carriers without the lock and always return `true`.

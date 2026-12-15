@@ -26,6 +26,7 @@
 #include <unordered_map>
 #include <cstddef>
 #include <utility>
+#include <mutex>
 
 namespace prime
 {

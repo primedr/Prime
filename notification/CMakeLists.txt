@@ -124,6 +124,14 @@ set_target_properties(prime_notification_performance PROPERTIES
 )
 
 # ────────────────────────────────────────────────────────────────────────────────
+# Tests: run each example application under CTest (each must exit with status 0)
+# ────────────────────────────────────────────────────────────────────────────────
+
+add_test(NAME prime_notification_basic COMMAND prime_notification_basic)
+add_test(NAME prime_notification_robust COMMAND prime_notification_robust)
+add_test(NAME prime_notification_performance COMMAND prime_notification_performance)
+
+# ────────────────────────────────────────────────────────────────────────────────
 # Optional: install targets (uncomment if needed)
 # ────────────────────────────────────────────────────────────────────────────────
 # install(TARGETS prime_notification

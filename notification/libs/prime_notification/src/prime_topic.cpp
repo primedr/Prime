@@ -118,13 +118,9 @@ void topic::notify
         {
             tup.first(pkg);
         }
-        catch (const std::exception& e)
-        {
-            return;
-        }
         catch (...)
         {
-            return;
+            // Receivers handle their own errors; continue with the next receiver
         }
         
         ++i;

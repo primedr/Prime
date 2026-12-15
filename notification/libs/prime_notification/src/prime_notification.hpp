@@ -74,10 +74,16 @@ bool notification::forward
 
     carrier_map::iterator ritr = carriers->find(car);
 
-    if ( ritr != carriers->end() )
+    if ( ritr == carriers->end() )
     {
-        ritr->second->forward(pkg);
+        return false;
     }
+    else if ( !ritr->second->active_.load(std::memory_order_acquire))
+    {
+        return false;
+    }
+
+    ritr->second->forward(pkg);
 
     return true;
 }

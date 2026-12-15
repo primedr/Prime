@@ -16,7 +16,7 @@ This plan orders the work for `Prime_networking_design.md` (revision 3) on the `
 
 | Phase | Work | Depends on |
 | --- | --- | --- |
-| 0 | Fix existing issues E1–E5 | — |
+| 0 | Fix existing issues E1–E4 (E5 deferred) | — |
 | 1 | Core: services, hashing, HMAC authenticator, `prime::value`, CBOR, JSON, codecs | 0 |
 | 2 | Notification: header, timestamper, carrier options, timestamp-ordered history | 1 |
 | 3 | Sharing: frames, engine, send and receive, offline queue, events, loopback | 2 |
@@ -37,11 +37,11 @@ Any existing failure is reported before work continues, so it isn't mistaken for
 
 | Fix | Change | New test in `prime_notification_test.cpp` |
 | --- | --- | --- |
-| E1 | Remove `#include <format>`. | Build at `-std=c++17` (phase 7). |
+| E1 | Remove `#include <format>`; add missing standard includes. | The library builds with GCC 11 at C++17. |
 | E2 | `thread_entry` locks `carrier_mtx` blocking after `front()`. | 10,000 dispatches while another thread registers and unregisters a carrier: all arrive. |
 | E3 | `topic::notify` catches per receiver and continues. | A throwing receiver doesn't stop the next one. |
-| E4 | Template `forward`/`dispatch` look up under the lock; `forward` returns `false` for a missing carrier. | `forward` to a missing carrier returns `false`. |
-| E5 | `topic::notify` copies receivers under the lock and calls outside it. | A receiver unbinds itself during delivery without deadlock. |
+| E4 | Template `forward` returns `false` for a missing or inactive carrier. | Template `forward` to a missing carrier returns `false`. |
+| E5 | Deferred (see design §2). | — |
 
 **After the fixes:** all existing unit tests, the new tests above and all six existing examples run again and must pass. The examples are also registered with CTest (each must exit with status 0), so `ctest` runs them along with the unit tests from here on.
 
@@ -244,7 +244,7 @@ Each new example is also registered with CTest. The phase ends with every unit t
 - `Prime_Notification_User_Guide.md`: `carrier_options`, timestamp-ordered history and `late`, new header fields, the timestamper, the delivery-order rule, the corrected statement about throwing receivers.
 - New `core/docs/Prime_Value_User_Guide.md`: `prime::value`, CBOR, JSON, limits, codecs.
 - `README.md`: new components, the `PRIME_NETWORKING` option, links to the guides.
-- `CHANGELOG.md`: an Unreleased section with the additions, the E1–E5 fixes and the `pkg_header::type` change.
+- `CHANGELOG.md`: an Unreleased section with the additions, the E1–E4 fixes and the `pkg_header::type` change.
 
 ## Phase 7. Verification
 

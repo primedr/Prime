@@ -16,6 +16,9 @@ set(CMAKE_CXX_EXTENSIONS        OFF)
 # Nice feature: show folder structure in IDEs (Xcode, VS, CLion, etc.)
 set_property(GLOBAL PROPERTY USE_FOLDERS ON)
 
+# Enable CTest from the build root so `ctest` runs every project's tests and examples
+enable_testing()
+
 # ─────────────────────────────────────────────────────────────
 # Add the subdirectories that contain their own CMakeLists.txt
 # ─────────────────────────────────────────────────────────────

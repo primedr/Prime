@@ -58,11 +58,11 @@ Everything else in this document is internal.
 
 | # | Problem | Fix |
 | --- | --- | --- |
-| E1 | `prime_notification.h` includes `<format>` (C++20). | Remove it; it is unused. |
+| E1 | `prime_notification.h` includes `<format>` (C++20), and `prime_topic.h` and `prime_carrier.h` rely on headers they don't include, so the library doesn't build with GCC. | Remove `<format>`; add the missing `<mutex>`, `<atomic>`, `<fstream>` and `<string>` includes. |
 | E2 | `notification::thread_entry` removes a package from the queue and drops it if `try_to_lock` on the carrier mutex fails. | Lock blocking, so no package is lost. |
 | E3 | `topic::notify` stops at the first receiver that throws. | Catch per receiver and continue. |
-| E4 | Template `forward`/`dispatch` look up the carrier without the lock and always return `true`. | Look up under the lock; return `false` for a missing carrier. |
-| E5 | `topic::notify` calls receivers while holding its lock; a receiver unbinding itself deadlocks. | Copy the receiver list under the lock, call outside it. |
+| E4 | Template `forward` always returns `true`, even for a missing carrier. | Return `false` for a missing or inactive carrier, as the non-template overload does. (Both overloads look up the carrier without the lock; fixing that safely needs shared ownership of carriers and is left for later.) |
+| E5 | A receiver that unbinds itself during delivery deadlocks, because receivers are called with the carrier and topic locks held. | **Deferred.** Calling receivers outside the locks would let a callback run after its receiver was destroyed, which the locks currently prevent. A safe fix (deferred removal during delivery) is left for later; the guide documents the rule meanwhile. |
 
 ## 3. Services (`prime_core`, `prime_services.h`)
 

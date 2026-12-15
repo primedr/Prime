@@ -456,20 +456,15 @@ void notification::thread_entry
         {
             package pkg = dispatch_queue.front();
 
-            std::unique_lock<std::recursive_mutex> lock(*carrier_mtx, std::try_to_lock);
-            
-            if ( lock.owns_lock() )
-            {
-                carrier_map::iterator ritr = carriers->find(pkg.header().carrier);
+            // Wait for the carrier map rather than dropping the package already taken from the queue
 
-                if ( ritr != carriers->end() )
-                {
-                    ritr->second->dispatch(pkg);
-                }
-            }
-            else
+            std::unique_lock<std::recursive_mutex> lock(*carrier_mtx);
+
+            carrier_map::iterator ritr = carriers->find(pkg.header().carrier);
+
+            if ( ritr != carriers->end() )
             {
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                ritr->second->dispatch(pkg);
             }
         }
     }

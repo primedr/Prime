@@ -30,7 +30,6 @@
 #include <map>
 #include <optional>
 #include <chrono>
-#include <format>
 #include <type_traits>
 #include <atomic>
 

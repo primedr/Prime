@@ -56,6 +56,11 @@ set_target_properties(prime_core_unit_tests PROPERTIES
     OUTPUT_NAME "prime_core_unit_tests"
 )
 
+# Enable CTest integration for Catch2
+include(CTest)
+include(Catch)
+catch_discover_tests(prime_core_unit_tests)
+
 # ────────────────────────────────────────────────────────────────────────────────
 # Executable: Example application (prime_threadpool_basic.cpp)
 # ────────────────────────────────────────────────────────────────────────────────
@@ -109,6 +114,14 @@ target_link_libraries(prime_threadpool_performance PRIVATE
 set_target_properties(prime_threadpool_performance PROPERTIES
     OUTPUT_NAME "prime_threadpool_performance"
 )
+
+# ────────────────────────────────────────────────────────────────────────────────
+# Tests: run each example application under CTest (each must exit with status 0)
+# ────────────────────────────────────────────────────────────────────────────────
+
+add_test(NAME prime_threadpool_basic COMMAND prime_threadpool_basic)
+add_test(NAME prime_threadpool_robust COMMAND prime_threadpool_robust)
+add_test(NAME prime_threadpool_performance COMMAND prime_threadpool_performance)
 
 # ────────────────────────────────────────────────────────────────────────────────
 # Optional: install targets (uncomment if needed)

@@ -1372,3 +1372,77 @@ TEST_CASE("Thread safety", "[thread]") {
         n.carrier_unregister("bind_race");
     }
 }
+
+
+// ════════════════════════════════════════════════════════════════════════════════
+// SECTION 14 — Regression fixes
+// ════════════════════════════════════════════════════════════════════════════════
+
+TEST_CASE("Regression fixes", "[regression]") {
+
+    SECTION("dispatch is not lost while carriers are registered concurrently") {
+        notification n;
+        n.carrier_register("steady");
+        std::atomic<int> received{0};
+        n.bind("steady", "t", make_handle([&received](const package&){
+            received.fetch_add(1, std::memory_order_relaxed);
+        }));
+
+        std::atomic<bool> churning{true};
+        std::thread churn([&]{
+            while (churning.load()) {
+                n.carrier_register("churn");
+                n.carrier_unregister("churn");
+            }
+        });
+
+        constexpr int COUNT = 10000;
+        for (int i = 0; i < COUNT; ++i)
+            n.dispatch("steady", "t", i);
+
+        REQUIRE(wait_until([&]{ return received.load() == COUNT; }, std::chrono::seconds(30)));
+        churning = false;
+        churn.join();
+        REQUIRE(received == COUNT);
+        n.carrier_unregister("steady");
+    }
+
+    SECTION("a throwing receiver does not stop later receivers (forward)") {
+        notification n;
+        n.carrier_register("throwing");
+        std::atomic<int> after{0};
+        n.bind("throwing", "t", make_handle([](const package&){
+            throw std::runtime_error("receiver failure");
+        }));
+        n.bind("throwing", "t", make_handle([&after](const package&){ ++after; }));
+        REQUIRE_NOTHROW(n.forward("throwing", "t", 1));
+        REQUIRE(after == 1);
+        n.carrier_unregister("throwing");
+    }
+
+    SECTION("a throwing receiver does not stop later receivers (dispatch)") {
+        notification n;
+        n.carrier_register("throwing_async");
+        std::atomic<int> after{0};
+        n.bind("throwing_async", "t", make_handle([](const package&){
+            throw 42;
+        }));
+        n.bind("throwing_async", "t", make_handle([&after](const package&){ ++after; }));
+        n.dispatch("throwing_async", "t", 1);
+        REQUIRE(wait_until([&]{ return after.load() == 1; }));
+        n.carrier_unregister("throwing_async");
+    }
+
+    SECTION("templated forward to an unknown carrier returns false") {
+        notification n;
+        REQUIRE_FALSE(n.forward("missing", "t", 1));
+        REQUIRE_FALSE(n.forward("missing", "t", std::string("payload")));
+    }
+
+    SECTION("templated forward to a known carrier returns true") {
+        notification n;
+        n.carrier_register("known");
+        REQUIRE(n.forward("known", "t", 1));
+        n.carrier_unregister("known");
+    }
+}
