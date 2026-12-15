@@ -269,5 +269,5 @@ Each new example is also registered with CTest. The phase ends with every unit t
 
 ## 3. Agreed defaults
 
-1. `hmac_authenticator` key derivation: 200,000 PBKDF2 iterations, fixed (about 0.1 s once, on a phone).
+1. `hmac_authenticator` key derivation: 200,000 PBKDF2 iterations, fixed (measured at about 0.3 s once on a desktop; expect roughly 0.3–0.6 s on a phone).
 2. Initial discovery window 2 s, then continuous discovery; heartbeat 1 s; peer timeout 5 s. All are transport settings.

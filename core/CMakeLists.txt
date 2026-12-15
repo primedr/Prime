@@ -21,13 +21,28 @@ add_library( prime_core STATIC)
 target_sources(prime_core PRIVATE
     # Headers (included for IDEs/intellisense)
     ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_core/src/prime_any.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_core/src/prime_cbor.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_core/src/prime_codec.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_core/src/prime_codec.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_core/src/prime_crypto.h
     ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_core/src/prime_handle.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_core/src/prime_hmac_authenticator.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_core/src/prime_json.h
     ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_core/src/prime_queue.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_core/src/prime_services.h
     ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_core/src/prime_threadpool.h
     ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_core/src/prime_threadpool.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_core/src/prime_value.h
 
     # Sources
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_core/src/prime_cbor.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_core/src/prime_codec.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_core/src/prime_crypto.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_core/src/prime_hmac_authenticator.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_core/src/prime_json.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_core/src/prime_services.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_core/src/prime_threadpool.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_core/src/prime_value.cpp
 )
 
 target_include_directories(prime_core PUBLIC
@@ -45,6 +60,12 @@ add_executable(prime_core_unit_tests)
 
 target_sources(prime_core_unit_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/unit_tests/prime_threadpool_test.cpp   # threadpool tests
+    ${CMAKE_CURRENT_SOURCE_DIR}/unit_tests/prime_value_test.cpp        # prime::value tests
+    ${CMAKE_CURRENT_SOURCE_DIR}/unit_tests/prime_cbor_test.cpp         # CBOR encoding tests
+    ${CMAKE_CURRENT_SOURCE_DIR}/unit_tests/prime_json_test.cpp         # JSON encoding tests
+    ${CMAKE_CURRENT_SOURCE_DIR}/unit_tests/prime_codec_test.cpp        # payload codec registry tests
+    ${CMAKE_CURRENT_SOURCE_DIR}/unit_tests/prime_crypto_test.cpp       # SHA-256, HMAC, PBKDF2 and authenticator tests
+    ${CMAKE_CURRENT_SOURCE_DIR}/unit_tests/prime_services_test.cpp    # timestamper and transport tests
 )
 
 target_link_libraries(prime_core_unit_tests PRIVATE

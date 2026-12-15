@@ -20,7 +20,7 @@ pn.carrier_register("ui");                                       // local, as to
 
 // 2. Build the application's transport: its own networking, its settings, an optional authenticator.
 auto net = std::make_shared<my_transport>(/* the app's address, TLS, … */);
-net->settings().encoding = frame_encoding::cbor;                  // optional; defaults are sensible
+net->settings().encoding = frame_encoding::CBOR;                  // optional; defaults are sensible
 net->authenticator(std::make_shared<hmac_authenticator>("long-random-token"));   // optional
 
 // 3. Register it. Sharing starts in the background.
@@ -106,12 +106,12 @@ SHA-256, HMAC and PBKDF2 are in `prime_crypto.h/.cpp`, written from FIPS 180-4, 
 ### 3.3 Transport [T1, T2, T3, T5, T6]
 
 ```cpp
-enum class frame_encoding : uint8_t { cbor = 1, json = 2 };
+enum class frame_encoding : uint8_t { CBOR = 1, JSON = 2 };
 
 struct transport_settings
 {
     std::string    node_id;                        // empty = random each start
-    frame_encoding encoding            = frame_encoding::cbor;
+    frame_encoding encoding            = frame_encoding::CBOR;
     size_t         queue_size          = 10'000;   // inbound, outbound and offline, each
     decode_limits  limits;                         // depth, string length, items, total size
     uint64_t       discovery_window_us = 2'000'000;  // initial phase only; discovery continues afterwards
@@ -246,7 +246,7 @@ Holds shared publishes while the transport is closed or their carrier is synchro
 `prime::value` holds null, bool, int64, double, string, bytes, an array, or a map with sorted string keys.
 
 - **CBOR:** RFC 8949 deterministic encoding (shortest forms, sorted keys, definite lengths).
-- **JSON:** integers beyond ±2^53 as `"#i:<digits>"`, bytes as `{"$b":"<base64>"}`, reals always with `.` or an exponent, keys sorted.
+- **JSON:** integers beyond ±2^53 as `{"$i":"<digits>"}`, bytes as `{"$b":"<base64>"}`, infinities and NaN as `{"$f":"inf"}` (`"-inf"`, `"nan"`), reals always with `.` or an exponent, keys sorted. Map keys that really start with `$` are written with one extra `$`, so they never look like these forms.
 - Decoders never throw; they enforce `decode_limits` and return nothing on bad input [S5].
 
 ### 6.2 Payload codecs [S3]

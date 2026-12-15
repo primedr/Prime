@@ -140,7 +140,7 @@ The transport carries the sharing settings, with documented defaults: node id (r
 `prime_core` defines an abstract `authenticator` (code size, sign, verify). An application may attach one to its transport. Prime then signs every outgoing frame before `send` and verifies every incoming frame before accepting it; frames that fail are dropped and reported. With none attached, frames carry no code and Prime accepts whatever the transport delivers.
 
 **T4. Ready-made HMAC authenticator.** *(Should)*
-`hmac_authenticator`, built from a token string, signs frames with HMAC-SHA256 truncated to 16 bytes, using a key derived once from the token with PBKDF2 (200,000 iterations, fixed: about 0.1 s once, on a phone). SHA-256, HMAC and PBKDF2 are implemented without dependencies. The token is never sent and never written to logs, history or events.
+`hmac_authenticator`, built from a token string, signs frames with HMAC-SHA256 truncated to 16 bytes, using a key derived once from the token with PBKDF2 (200,000 iterations, fixed: about 0.3 s once on a desktop, longer on a phone). SHA-256, HMAC and PBKDF2 are implemented without dependencies. The token is never sent and never written to logs, history or events.
 
 **T5. Registration and lifetime.** *(Must)*
 `transport_register` starts sharing and `transport_unregister` stops it (announcing that the store is leaving). Version 1 takes one transport at a time. After unregistering, or if the store is destroyed, calls from the transport are ignored and no callback reaches the application.
