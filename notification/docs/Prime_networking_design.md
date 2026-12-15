@@ -229,6 +229,10 @@ For each frame:
 
 Each drop raises a `dropped` event with its reason. Nothing is sent back to the sender.
 
+### 5.3a Lock order
+
+The notification instance's network lock is held only for quick operations (stamping, handing a package to the engine, swapping the engine pointer) and never while taking a carrier lock, so sharing can't join the existing lock-order problem (E7). The engine's own lock is held only while moving items in and out of its queues; it calls into the notification instance only without it. `transport_unregister` takes the engine out under the network lock and stops it outside the lock.
+
 ### 5.4 Offline queue [L5]
 
 Holds shared publishes while the transport is closed or their carrier is synchronising; sends them in order when possible. Bounded by `queue_size`; when full, the oldest is dropped with an event. Nothing is queued before a transport is registered.
@@ -304,7 +308,22 @@ A peer serving a request sends each topic's current value newer than `since` as 
 
 ## 8. Loopback transport [T8]
 
-`loopback_hub` connects stores in one process: a frame sent by one reaches all the others. Tests can add delay, drop, duplicate and reorder frames, disconnect and reconnect a store, and use a deterministic mode where frames move only when the test calls `deliver_all()`. It is written the way an application would write its own transport.
+```cpp
+auto hub = loopback_hub::create(/*deterministic=*/false, /*max_frame=*/65536, /*seed=*/1);
+auto net = hub->connect();                  // a loopback_transport, initially closed
+pn.transport_register(net);
+net->open();                                // reports opened(); close() reports closed()
+hub->set_faults({ /*latency_us*/ 0, /*drop*/ 0.1, /*duplicate*/ 0.0, /*reorder*/ 0.3 });
+hub->deliver_all();                         // deterministic mode: move pending frames now
+```
+
+`loopback_hub` connects stores in one process: a frame sent by one open transport reaches every other open transport. Tests can add delay, drop, duplicate and reorder frames (with a seeded generator, so faults repeat run to run), close and reopen a store, and use a deterministic mode where frames move only when the test calls `deliver_all()`. It is written the way an application would write its own transport.
+
+It has no buffering of its own: a burst larger than the receiving store's `queue_size` can arrive faster than that store decodes it, and the excess is dropped and reported as `dropped` with reason `queue_full`, exactly as the bounded-queue requirement says. Real networks buffer and slow the sender, so this mostly matters in tests.
+
+## 8a. Verification notes
+
+GCC 11's thread sanitizer doesn't intercept `pthread_cond_clockwait`, which libstdc++ uses for `condition_variable::wait_for` with the steady clock (GCC bug 101978). It then reports hundreds of false races and "double locks" around the engine's and hub's waits. Switching those waits to the system clock for a test build removed every report, confirming they were false; the steady clock stays in the code. Thread-sanitizer runs (plan phase 7) should use GCC 12 or later, or Clang.
 
 ## 9. Build [B1, B2]
 

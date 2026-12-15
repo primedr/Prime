@@ -17,6 +17,12 @@
 
 #include "prime_notification.h"
 
+#ifndef PRIME_NETWORKING
+#define PRIME_NETWORKING 1      // sharing is built in unless the build turns it off
+#endif
+
+#include "prime_network_engine.h"      // always included: notification owns a (possibly unused) engine pointer
+
 #include <random>
 
 using namespace prime;
@@ -74,6 +80,18 @@ notification::~notification
 ()
 {
     active_.store(false, std::memory_order_release);   // must be first
+
+    // Stop sharing before carriers go away
+    {
+        std::shared_ptr<transport> trans;
+        {
+            std::lock_guard<std::mutex> lock(network_mutex_);
+#if PRIME_NETWORKING
+            if ( network_ ) trans = network_->transport();
+#endif
+        }
+        if ( trans ) transport_unregister(trans);
+    }
     
     // Unregister all carriers (this calls their destructors, which set active_=false)
     {
@@ -423,7 +441,8 @@ bool notification::carrier_register
     if ( ritr == carriers->end() )   // unavailable so add it
     {
         bool res;
-        std::tie(std::ignore, res) = carriers->insert(carrier_pair(car, std::unique_ptr<carrier>(new carrier(car, log_file, opt))));
+        std::tie(std::ignore, res) = carriers->insert(carrier_pair(car, std::unique_ptr<carrier>(new carrier(car, log_file, opt,
+                                                                [this](const package &pkg) { shared_delivered(pkg); }))));
 
         return res;
     }
@@ -548,6 +567,17 @@ pkg_header notification::stamp_header
     hdr.run          = process_run();
     hdr.id           = next_package_id.fetch_add(1, std::memory_order_relaxed);
 
+#if PRIME_NETWORKING
+    // Packages on shared carriers carry this node's id and follow the hybrid logical clock
+    if ( network_active_.load(std::memory_order_acquire) && carrier_shared(car) )
+    {
+        std::lock_guard<std::mutex> lock(network_mutex_);
+
+        if ( network_ )
+            network_->stamp(hdr);
+    }
+#endif
+
     return hdr;
 }
 
@@ -584,4 +614,120 @@ bool notification::dispatch_package
     dispatch_queue.push(pkg);
 
     return true;
+}
+
+///-----------------------------------------------------------------------------
+///
+bool notification::transport_register
+(
+    std::shared_ptr<transport> trans    ///< application transport carrying shared carriers
+)
+{
+#if PRIME_NETWORKING
+    if ( !trans || !trans->settings().valid() )
+        return false;
+
+    // Registered before taking the network lock: that lock is never held while taking carrier locks
+    carrier_register("prime.status");   // local carrier for sharing events
+
+    {
+        std::lock_guard<std::mutex> lock(network_mutex_);
+
+        if ( network_ )
+            return false;               // version 1 takes one transport at a time
+
+        network_ = std::make_unique<detail::network_engine>(*this, trans);
+        network_->start();
+        network_active_.store(true, std::memory_order_release);
+    }
+
+    return true;
+#else
+    (void)trans;
+    return false;
+#endif
+}
+
+///-----------------------------------------------------------------------------
+/// The engine is taken out under the lock but stopped outside it, so its thread
+/// can finish any call into this instance without waiting on the lock.
+///
+bool notification::transport_unregister
+(
+    const std::shared_ptr<transport> &trans     ///< transport given to transport_register
+)
+{
+#if PRIME_NETWORKING
+    std::unique_ptr<detail::network_engine> engine;
+
+    {
+        std::lock_guard<std::mutex> lock(network_mutex_);
+
+        if ( !network_ || network_->transport() != trans )
+            return false;
+
+        network_active_.store(false, std::memory_order_release);
+        engine = std::move(network_);
+    }
+
+    engine->stop();
+    return true;
+#else
+    (void)trans;
+    return false;
+#endif
+}
+
+///-----------------------------------------------------------------------------
+///
+bool notification::carrier_shared
+(
+    const std::string &car              ///< carrier name
+)
+{
+    std::lock_guard<std::recursive_mutex> block(*carrier_mtx);
+
+    auto ritr = carriers->find(car);
+
+    return ritr != carriers->end() && ritr->second->options().shared;
+}
+
+///-----------------------------------------------------------------------------
+///
+void notification::shared_delivered
+(
+    const package &pkg                  ///< package delivered on a shared carrier
+)
+{
+#if PRIME_NETWORKING
+    if ( !network_active_.load(std::memory_order_acquire) )
+        return;
+
+    std::lock_guard<std::mutex> lock(network_mutex_);
+
+    if ( network_ )
+        network_->shared_delivered(pkg);
+#else
+    (void)pkg;
+#endif
+}
+
+///-----------------------------------------------------------------------------
+///
+uint64_t notification::clock_now
+()
+{
+    return clock_.load(std::memory_order_acquire)->now_us();
+}
+
+///-----------------------------------------------------------------------------
+///
+void notification::publish_status
+(
+    const std::string &top,             ///< event name
+    value payload                       ///< event details
+)
+{
+    package pkg(stamp_header(delivery::DISPATCH, delivery::DISPATCH, top, "prime.status", sizeof(value)), std::move(payload));
+    dispatch_package(pkg);
 }

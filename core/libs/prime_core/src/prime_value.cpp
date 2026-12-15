@@ -520,6 +520,38 @@ value& value::operator[]
 
 ///-----------------------------------------------------------------------------
 ///
+const value& value::at
+(
+    const std::string &key  ///< map key to read
+)
+const
+{
+    const value *found = find(key);
+
+    if ( !found )
+        throw std::out_of_range("prime::value: no map entry \"" + key + "\"");
+
+    return *found;
+}
+
+///-----------------------------------------------------------------------------
+///
+const value& value::at
+(
+    size_t index            ///< array index
+)
+const
+{
+    const array_t *items = get_array();
+
+    if ( !items || index >= items->size() )
+        throw std::out_of_range("prime::value: array index out of range");
+
+    return (*items)[index];
+}
+
+///-----------------------------------------------------------------------------
+///
 void value::push_back
 (
     value val               ///< value to append

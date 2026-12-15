@@ -23,7 +23,10 @@ target_sources(prime_notification PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_notification/src/prime_carrier.h
     ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_notification/src/prime_carrier.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_notification/src/prime_connection.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_notification/src/prime_frame.h
     ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_notification/src/prime_notification.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_notification/src/prime_loopback.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_notification/src/prime_network_engine.h
     ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_notification/src/prime_notification.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_notification/src/prime_package.h
     ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_notification/src/prime_receiver.h
@@ -32,6 +35,9 @@ target_sources(prime_notification PRIVATE
     # Sources
     ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_notification/src/prime_carrier.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_notification/src/prime_connection.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_notification/src/prime_frame.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_notification/src/prime_loopback.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_notification/src/prime_network_engine.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_notification/src/prime_notification.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_notification/src/prime_topic.cpp
 )
@@ -43,6 +49,15 @@ target_include_directories(prime_notification PUBLIC
 
 # prime_notification uses prime_core's services, values and codecs
 target_link_libraries(prime_notification PUBLIC prime_core)
+
+# Sharing over application transports is built in by default; turn it off to leave it out
+option(PRIME_NETWORKING "Build sharing over application transports into prime_notification" ON)
+
+if (PRIME_NETWORKING)
+    target_compile_definitions(prime_notification PUBLIC PRIME_NETWORKING=1)
+else()
+    target_compile_definitions(prime_notification PUBLIC PRIME_NETWORKING=0)
+endif()
 
 # If you have any additional dependencies (e.g. pthread, filesystem), add them here
 # target_link_libraries(prime_notification PUBLIC Threads::Threads)
@@ -56,6 +71,7 @@ add_executable(prime_notification_unit_tests)
 target_sources(prime_notification_unit_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/unit_tests/prime_notification_test.cpp   # main Catch2 tests
     ${CMAKE_CURRENT_SOURCE_DIR}/unit_tests/prime_notification_ext_test.cpp   # header, timestamper and ordering tests
+    ${CMAKE_CURRENT_SOURCE_DIR}/unit_tests/prime_network_test.cpp   # frames and sharing between stores
 )
 
 target_link_libraries(prime_notification_unit_tests PRIVATE

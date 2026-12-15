@@ -30,6 +30,7 @@
 #include <utility>
 #include <atomic>
 #include <fstream>
+#include <functional>
 #include <string>
 
 namespace prime
@@ -58,8 +59,10 @@ class carrier
     public:
     //-------------------------------------------------------------------------
     
+    using share_hook = std::function<void(const package&)>;  ///< called with every package delivered on a shared carrier
+
     /// Constructor
-    carrier ( const std::string &car, std::ofstream &file, const carrier_options &opt = {} );
+    carrier ( const std::string &car, std::ofstream &file, const carrier_options &opt = {}, share_hook hook = {} );
     /// Destructor
     ~carrier ();
     
@@ -127,6 +130,7 @@ class carrier
     
     std::string                 name;               ///< carrier name
     carrier_options             options_;           ///< options the carrier was registered with
+    share_hook                  share_hook_;        ///< hands delivered packages to sharing (shared carriers only)
     std::unique_ptr<std::thread> thread;            ///< thread to handle the messages
     mutable std::mutex          mutex;              ///< mutex to protect topic map and binding
     std::condition_variable     queue_cond;         ///< condition variable when queue is waiting

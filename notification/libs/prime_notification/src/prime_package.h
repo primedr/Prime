@@ -85,6 +85,11 @@ struct pkg_header
     uint8_t flags = 0;                      ///< pkg_flag values
 };
 
+namespace detail
+{
+    struct frame;
+}
+
 ///-----------------------------------------------------------------------------
 /// Wrapper for a notification package with type-safe payload access.
 ///
@@ -118,6 +123,13 @@ class package
 
     friend class carrier;
     friend class notification;
+    friend struct detail::frame;
+
+    /// @brief Tag selecting the constructor that takes an already type-erased payload
+    struct erased_t {};
+
+    /// @brief Construct from a header and an already type-erased payload (used when receiving frames)
+    package ( pkg_header hdr, prime::any payload, erased_t );
 
     /// @brief Header for changing by the notification system (flags set on delivery)
     pkg_header& header_mutable ();
@@ -205,6 +217,19 @@ inline bool pkg_header::has
 const noexcept
 {
     return (flags & flag) != 0;
+}
+
+///-----------------------------------------------------------------------------
+///
+inline package::package
+(
+    pkg_header hdr,         ///< the header metadata
+    prime::any payload,     ///< type-erased payload (empty for no payload)
+    erased_t                ///< selects this constructor
+)
+: header_(std::move(hdr)), payload_(std::move(payload))
+{
+    header_.empty = !payload_.has_value();
 }
 
 ///-----------------------------------------------------------------------------

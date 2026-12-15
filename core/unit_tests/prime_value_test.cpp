@@ -101,6 +101,13 @@ TEST_CASE("value builds nested maps and arrays", "[value][nesting]")
     REQUIRE_THROWS_AS(root["tags"][-1], std::out_of_range);
     REQUIRE_THROWS_AS(root["tags"][5], std::out_of_range);
 
+    const value& frozen = root;
+    REQUIRE(frozen.at("hp").as_int() == 12);
+    REQUIRE(frozen.at("tags").at(1).as_string() == "green");
+    REQUIRE_THROWS_AS(frozen.at("missing"), std::out_of_range);
+    REQUIRE_THROWS_AS(frozen.at("tags").at(9), std::out_of_range);
+    REQUIRE_THROWS_AS(frozen.at(0), std::out_of_range);      // a map, not an array
+
     REQUIRE(root.find("hp") != nullptr);
     REQUIRE(root.find("missing") == nullptr);
     REQUIRE(value(1).find("hp") == nullptr);

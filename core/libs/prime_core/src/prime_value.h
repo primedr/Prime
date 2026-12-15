@@ -170,6 +170,10 @@ class value
     value& operator[] ( size_t index );
     /// @brief Access an array element (so v[0] isn't mistaken for a null key) – throws std::out_of_range if out of range
     value& operator[] ( int index );
+    /// @brief Read a map entry – throws std::out_of_range if not a map or the key is missing
+    const value& at ( const std::string &key ) const;
+    /// @brief Read an array element – throws std::out_of_range if not an array or out of range
+    const value& at ( size_t index ) const;
     /// @brief Append to an array, turning a null value into an array if needed
     void push_back ( value val );
     /// @brief Number of entries in an array or map, length of a string or byte string, otherwise 0
