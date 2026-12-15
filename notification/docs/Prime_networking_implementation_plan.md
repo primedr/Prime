@@ -1,6 +1,6 @@
 # Prime networking: implementation plan
 
-Draft for review · Revision 3 · Dec 14, 2026
+Draft for review · Revision 4 · Dec 15, 2026
 
 This plan orders the work for `Prime_networking_design.md` (revision 3) on the `feature/networking` branch. Design sections are given as §n, requirement ids in brackets.
 
@@ -93,7 +93,7 @@ Any existing failure is reported before work continues, so it isn't mistaken for
 | Task | Change | Design | Req |
 | --- | --- | --- | --- |
 | 3.1 | Frame encode and decode: prefix, envelope, CBOR or JSON, authentication code. | §6.3 | S4, T3 |
-| 3.2 | `transport_register/unregister`; settings check; engine created and destroyed; sink attach and detach; `leave` on unregister. | §3.3, §5.1 | T2, T5 |
+| 3.2 | `delivery_target`, `transport`, `local_transport` (default) and `remote_transport`; `transport_register/unregister` swap the current transport safely; the remote transport's engine is created by `attach` and stopped by `detach`. | §3.3, §3.4, §5.1 | T1, T1a, T1b, T2, T5 |
 | 3.3 | Engine thread, bounded queues, duplicate memory, timers from the timestamper. | §5.1 | L7, I1 |
 | 3.4 | Sending: internal hook on shared carriers, hybrid clock, encode, sign, `send`. | §5.2 | L1, L4 |
 | 3.5 | Receiving: steps 1–8 (`prime.link` stubbed until phase 4). | §5.3 | L2, L3, S5 |
@@ -101,6 +101,8 @@ Any existing failure is reported before work continues, so it isn't mistaken for
 | 3.7 | `prime.status` events. | §5.5 | L6 |
 | 3.8 | `loopback_hub` with faults and deterministic mode. | §8 | T8 |
 | 3.9 | `PRIME_NETWORKING` CMake option. | §9 | B2 |
+
+Phase 3 was first built with the engine owned by `notification` and a sharing hook in each carrier, then restructured (Dec 15) so all delivery goes through a transport: `notification` reaches carriers only through `delivery_target`, and the engine lives inside `remote_transport`. The tests below apply to the restructured code.
 
 Until phase 4, every shared carrier counts as synchronised once the transport opens.
 
@@ -123,7 +125,7 @@ Until phase 4, every shared carrier counts as synchronised once the transport op
 | --- | --- | --- | --- |
 | 4.1 | `prime.link` carrier, topics and payloads. | §7 | D1 |
 | 4.2 | Initial discovery window, then continuous discovery; a peer found later re-triggers synchronisation for carriers that found no one. | §7 | D2 |
-| 4.3 | Peer table, `peer_list()`, heartbeats, timeouts, `leave`, events. | §7 | D5, D6 |
+| 4.3 | Peer table, `remote_transport::peers()`, heartbeats, timeouts, `leave`, events. | §7 | D5, D6 |
 | 4.4 | Per-carrier synchronisation: oldest first, `sync_not_shared`, timeouts, fallback; publishes queued until synchronised. | §7 | D3, D4 |
 | 4.5 | Serving synchronisation requests. | §7 | D4 |
 | 4.6 | Carriers shared later synchronise on their own; reopening repeats discovery and synchronisation. | §7 | D4, D7 |
@@ -138,7 +140,7 @@ Until phase 4, every shared carrier counts as synchronised once the transport op
 - A carrier registered as shared after start-up synchronises on its own.
 - Reopening the transport: only values newer than those held are sent.
 - Restart with the same node id: starts empty, synchronises, peers see a new start time.
-- `peer_list()` reflects joins, leaves and dropped heartbeats, with events.
+- `remote_transport::peers()` reflects joins, leaves and dropped heartbeats, with events.
 - Sync replies addressed to another store are ignored.
 
 ## Phase 5. Examples (`notification/apps/`)
@@ -148,7 +150,7 @@ Single `.cpp` files like the existing examples, printing each step.
 | Example | Shows |
 | --- | --- |
 | `network_basic` | Two stores over loopback: a shared and a local carrier, publish and receive, history in both. |
-| `network_startup` | A late joiner discovering peers and synchronising; `peer_list()` and `prime.status` events. |
+| `network_startup` | A late joiner discovering peers and synchronising; `remote_transport::peers()` and `prime.status` events. |
 | `network_reconnect` | Closing and reopening the transport; the offline queue; catch-up; a late arrival. |
 | `network_auth` | The guide's basic authenticator, then `hmac_authenticator`; a store with the wrong token rejected. |
 | `network_performance` | Throughput and latency over loopback [B3]; local benchmark comparison [B4]. |
@@ -173,7 +175,7 @@ Each new example is also registered with CTest. The phase ends with every unit t
 
    ```cpp
    // A basic transport: UDP broadcast on the local network (illustrative; error handling trimmed)
-   class udp_broadcast_transport : public prime::transport
+   class udp_broadcast_transport : public prime::remote_transport
    {
    public:
        explicit udp_broadcast_transport(uint16_t port) : port_(port) {}
@@ -186,6 +188,7 @@ Each new example is also registered with CTest. The phase ends with every unit t
        }
        void stop() { closed(); close_socket(sock_); reader_.join(); }
 
+   protected:
        bool   send(const uint8_t* d, size_t n) noexcept override { return send_broadcast(sock_, port_, d, n); }
        size_t max_frame_size() const noexcept override { return 60'000; }
        bool   encrypted() const noexcept override { return false; }
@@ -203,7 +206,7 @@ Each new example is also registered with CTest. The phase ends with every unit t
 
    auto net = std::make_shared<udp_broadcast_transport>(47000);
    net->settings().node_id = "kitchen-tablet";          // optional settings
-   pn.transport_register(net);
+   pn.transport_register(net);   // replaces the default local transport
    net->start();
    ```
 
@@ -235,7 +238,7 @@ Each new example is also registered with CTest. The phase ends with every unit t
    - read current values with `history_last` each frame;
    - a receiver that pushes packages into a `prime::queue`, drained by the main loop;
    - the framework's own "run on the main thread" call (Godot `call_deferred`, Qt queued connections, Apple `dispatch_async` to the main queue, Win32 `PostMessage`).
-9. **Start-up:** discovery, the oldest store as source of truth, carrier synchronisation, `peer_list()`, heartbeats, leaving, reconnecting; the one-way limit.
+9. **Start-up:** discovery, the oldest store as source of truth, carrier synchronisation, `remote_transport::peers()`, heartbeats, leaving, reconnecting; the one-way limit.
 10. **Events:** `prime.status` topics and payloads.
 11. **Troubleshooting:** each drop reason and what to check.
 

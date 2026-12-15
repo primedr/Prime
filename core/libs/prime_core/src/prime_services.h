@@ -21,8 +21,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <memory>
-#include <mutex>
 #include <string>
 
 namespace prime
@@ -66,7 +64,7 @@ std::string timestamp_format ( uint64_t time_us );
 ///-----------------------------------------------------------------------------
 /// @brief   Proves that frames come from a trusted sender.
 ///
-/// Attach one to a transport with transport::authenticator(). Prime then signs
+/// Attach one to a remote transport with remote_transport::authenticator(). Prime then signs
 /// every outgoing frame with sign() and checks every incoming frame with
 /// verify(), dropping frames that fail. Both are called from Prime's sharing
 /// thread only, must not throw, and must always produce code_size() bytes.
@@ -95,11 +93,12 @@ enum class frame_encoding : uint8_t
 };
 
 ///-----------------------------------------------------------------------------
-/// @brief   Sharing settings carried by a transport.
+/// @brief   Sharing settings carried by a remote transport.
 ///
-/// Prime reads these when the transport is registered. Change them before
-/// calling notification::transport_register; later changes have no effect
-/// until the transport is registered again.
+/// Carried by a remote transport (remote_transport::settings()). Prime reads them
+/// when the transport is registered. Change them before calling
+/// notification::transport_register; later changes have no effect until the
+/// transport is registered again.
 ///
 struct transport_settings
 {
@@ -115,124 +114,6 @@ struct transport_settings
 
     /// @brief True if the settings can be used (non-zero sizes and timings, peer timeout longer than the heartbeat)
     bool valid () const noexcept;
-};
-
-class transport;
-
-namespace detail
-{
-
-///-----------------------------------------------------------------------------
-/// @brief   Receives what a transport reports. Implemented inside Prime.
-///
-/// Calls may arrive from any thread, and may still arrive briefly after the
-/// sink has been detached, so implementations must check their own state.
-///
-class transport_sink
-{
-    public:
-    //-------------------------------------------------------------------------
-
-    /// @brief Destructor
-    virtual ~transport_sink () = default;
-
-    /// @brief The transport's network is up
-    virtual void transport_opened () noexcept = 0;
-    /// @brief The transport's network is down
-    virtual void transport_closed () noexcept = 0;
-    /// @brief One whole frame arrived
-    virtual void transport_received ( const uint8_t *data, size_t len ) noexcept = 0;
-    /// @brief The transport reported an error
-    virtual void transport_error ( int code, const std::string &what ) noexcept = 0;
-};
-
-///-----------------------------------------------------------------------------
-/// @brief   Prime's access to a transport's sink. Not for application use.
-///
-struct transport_access
-{
-    /// @brief Connect a transport to a sink
-    static void attach ( transport &trans, std::shared_ptr<transport_sink> sink );
-    /// @brief Disconnect a transport from its sink; later reports are ignored
-    static void detach ( transport &trans );
-    /// @brief True if the transport is connected to a sink
-    static bool attached ( const transport &trans );
-};
-
-}
-
-///-----------------------------------------------------------------------------
-/// @brief   The application's network connection, as seen by Prime.
-///
-/// Derive from this class to connect Prime to any network: a socket, a
-/// WebSocket, a relay, a broadcast channel. The derived class does all the
-/// networking (connecting, addresses, reconnecting, encryption). Prime only
-/// hands it whole frames to send, and is told what happens through the
-/// protected calls opened(), closed(), received() and error(), which may be
-/// made from any thread.
-///
-/// Register an instance with notification::transport_register to start
-/// sharing. The transport also carries the sharing settings and, optionally,
-/// an authenticator.
-///
-class transport
-{
-    friend struct detail::transport_access;
-
-    // @brief Not allowed to copy this object.
-    transport ( const transport& ) = delete;
-    // @brief Not allowed to copy this object.
-    transport& operator= ( const transport& ) = delete;
-
-    public:
-    //-------------------------------------------------------------------------
-
-    /// @brief Constructor
-    transport () = default;
-    /// @brief Destructor – detaches from Prime, so no further reports are delivered
-    virtual ~transport ();
-
-    /// @brief Sharing settings, read when the transport is registered
-    transport_settings& settings () noexcept;
-    /// @brief Sharing settings, read when the transport is registered
-    const transport_settings& settings () const noexcept;
-
-    /// @brief Attach an authenticator (or nullptr for none), before registering the transport
-    void authenticator ( std::shared_ptr<prime::authenticator> auth ) noexcept;
-    /// @brief The attached authenticator, or nullptr
-    std::shared_ptr<prime::authenticator> authenticator () const noexcept;
-
-    /// @brief Send one whole frame to the network; must not block. Return false if it couldn't be accepted.
-    virtual bool send ( const uint8_t *data, size_t len ) noexcept = 0;
-    /// @brief Largest frame, in bytes, that send() accepts
-    virtual size_t max_frame_size () const noexcept = 0;
-    /// @brief True if frames are encrypted on the wire (reported in events only)
-    virtual bool encrypted () const noexcept = 0;
-    /// @brief True if frames from one sender arrive whole and in the order sent
-    virtual bool ordered () const noexcept;
-
-    protected:
-    //-------------------------------------------------------------------------
-
-    /// @brief Report that the network is up; Prime starts discovery and sends queued packages
-    void opened () noexcept;
-    /// @brief Report that the network is down; Prime queues shared packages until it reopens
-    void closed () noexcept;
-    /// @brief Hand Prime one whole frame that arrived from the network
-    void received ( const uint8_t *data, size_t len ) noexcept;
-    /// @brief Report a transport error; Prime publishes it as an event
-    void error ( int code, const std::string &what ) noexcept;
-
-    private:
-    //-------------------------------------------------------------------------
-
-    /// @brief Current sink, copied under the lock
-    std::shared_ptr<detail::transport_sink> sink () const noexcept;
-
-    transport_settings                      settings_;      ///< sharing settings
-    std::shared_ptr<prime::authenticator>   auth_;          ///< optional authenticator
-    std::shared_ptr<detail::transport_sink> sink_;          ///< where reports go, set while registered
-    mutable std::mutex                      sink_mutex_;    ///< protects sink_
 };
 
 }

@@ -70,9 +70,9 @@ bool notification::forward
 
     package pkg(stamp_header(delivery::FORWARD, del, top, car, sizeof(Tpld)), pyld);
 
-    // push to the appropriate carrier
+    // hand to the current transport, which delivers it (and shares it if it is a remote transport)
 
-    return forward_package(pkg);
+    return current_transport()->forward(pkg);
 }
 
 ///-----------------------------------------------------------------------------
@@ -88,9 +88,9 @@ bool notification::dispatch
 {
     package pkg(stamp_header(delivery::DISPATCH, del, top, car, sizeof(Tpld)), pyld);
 
-    // push to the notification queue
+    // hand to the current transport, which queues it (and shares it if it is a remote transport)
 
-    return dispatch_package(pkg);
+    return current_transport()->dispatch(pkg);
 }
 
 ///-----------------------------------------------------------------------------

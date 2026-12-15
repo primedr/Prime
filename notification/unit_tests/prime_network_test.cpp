@@ -53,8 +53,8 @@ static bool wait_until(Predicate&& pred, std::chrono::milliseconds timeout = std
     return false;
 }
 
-/// A transport the test drives by hand: frames sent are captured, frames can be injected
-class probe_transport : public transport {
+/// A remote transport the test drives by hand: frames sent are captured, frames can be injected
+class probe_transport : public remote_transport {
 public:
     bool send(const uint8_t* data, size_t len) noexcept override {
         std::lock_guard<std::mutex> lock(mtx);
@@ -384,7 +384,7 @@ TEST_CASE("Transport registration", "[network][register]") {
             n.forward("game", "t", 1);
         }
         t->inject(make_frame("game", "t", 1000, 5));   // the store is gone: must not crash
-        REQUIRE_FALSE(detail::transport_access::attached(*t));
+        REQUIRE(t->node_id().empty());                  // detached when the store was destroyed
     }
 
     SECTION("transport events are published on prime.status") {
@@ -400,6 +400,87 @@ TEST_CASE("Transport registration", "[network][register]") {
         t->close();
         REQUIRE(wait_until([&]{ return events.count("transport_opened") == 1 && events.count("transport_closed") == 1; }));
         n.transport_unregister(t);
+    }
+}
+
+
+TEST_CASE("Transports carry every publish", "[network][transport]") {
+
+    /// A plain transport (not remote) that counts what passes through, then delivers locally
+    class counting_transport : public transport {
+    public:
+        bool attach(delivery_target& t) override { target = &t; ++attaches; return true; }
+        void detach() override { ++detaches; }
+        bool forward(const package& pkg) override { ++forwards; return target->deliver_now(pkg); }
+        bool dispatch(const package& pkg) override { ++dispatches; return target->deliver_queued(pkg); }
+
+        delivery_target* target = nullptr;
+        std::atomic<int> attaches{0}, detaches{0}, forwards{0}, dispatches{0};
+    };
+
+    SECTION("a registered transport sees every publish and still delivers locally") {
+        notification n;
+        n.carrier_register("game");
+        inbox got;
+        n.bind("game", "t", make_handle(std::ref(got)));
+
+        auto t = std::make_shared<counting_transport>();
+        REQUIRE(n.transport_register(t));
+        REQUIRE(t->attaches == 1);
+
+        REQUIRE(n.forward("game", "t", 1));
+        REQUIRE(n.dispatch("game", "t", 2));
+        REQUIRE(wait_until([&]{ return got.count() == 2; }));
+        REQUIRE(t->forwards == 1);
+        REQUIRE(t->dispatches == 1);
+
+        REQUIRE(n.transport_unregister(t));
+        REQUIRE(t->detaches == 1);
+
+        n.forward("game", "t", 3);                      // back on the local transport
+        REQUIRE(t->forwards == 1);
+        REQUIRE(got.count() == 3);
+    }
+
+    SECTION("a transport that refuses to attach is not registered") {
+        class refusing_transport : public counting_transport {
+        public:
+            bool attach(delivery_target&) override { return false; }
+        };
+        notification n;
+        auto t = std::make_shared<refusing_transport>();
+        REQUIRE_FALSE(n.transport_register(t));
+        REQUIRE_FALSE(n.transport_unregister(t));
+    }
+
+    SECTION("a remote transport has no peers before the start-up protocol and an id while registered") {
+        notification n;
+        auto t = std::make_shared<probe_transport>();
+        REQUIRE(t->node_id().empty());
+        REQUIRE(t->peers().empty());
+        REQUIRE(n.transport_register(t));
+        REQUIRE_FALSE(t->node_id().empty());
+        REQUIRE(n.transport_unregister(t));
+        REQUIRE(t->node_id().empty());
+    }
+
+    SECTION("publishing while transports are swapped loses nothing locally") {
+        notification n;
+        n.carrier_register("game", carrier_options{true});
+        std::atomic<int> got{0};
+        n.bind("game", "t", make_handle([&](const package&) { ++got; }));
+
+        std::atomic<bool> stop{false};
+        std::thread publisher([&] {
+            for (int i = 0; i < 2000; ++i) n.forward("game", "t", i);
+            stop = true;
+        });
+        while (!stop) {
+            auto t = std::make_shared<probe_transport>();
+            if (n.transport_register(t)) { t->open(); n.transport_unregister(t); }
+        }
+        publisher.join();
+        REQUIRE(got == 2000);
     }
 }
 
@@ -455,8 +536,10 @@ TEST_CASE("Sharing between stores", "[network][share]") {
         events.watch(b.n, "dropped");
 
         a.n.forward("game", "t", 5);
-        REQUIRE(wait_until([&]{ return events.count("dropped") >= 1; }));
+        // The event and the delivery come from different carrier threads, so wait for both
+        REQUIRE(wait_until([&]{ return events.count("dropped") >= 1 && b.received.count() >= 1; }));
         REQUIRE(events.reason("dropped") == "duplicate");
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
         REQUIRE(b.received.count() == 1);
     }
 

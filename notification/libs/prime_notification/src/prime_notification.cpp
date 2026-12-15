@@ -17,12 +17,6 @@
 
 #include "prime_notification.h"
 
-#ifndef PRIME_NETWORKING
-#define PRIME_NETWORKING 1      // sharing is built in unless the build turns it off
-#endif
-
-#include "prime_network_engine.h"      // always included: notification owns a (possibly unused) engine pointer
-
 #include <random>
 
 using namespace prime;
@@ -71,6 +65,10 @@ notification::notification
     
     timestamper_unregister();   // start with the system clock
     
+    local_ = std::make_shared<local_transport>();
+    local_->attach(*this);
+    std::atomic_store(&transport_, local_);   // start with local delivery
+    
     thread = std::make_unique<std::thread>([this] { thread_entry(); });
 }
 
@@ -81,16 +79,10 @@ notification::~notification
 {
     active_.store(false, std::memory_order_release);   // must be first
 
-    // Stop sharing before carriers go away
+    // Detach a registered transport (stopping any sharing) before carriers go away
     {
-        std::shared_ptr<transport> trans;
-        {
-            std::lock_guard<std::mutex> lock(network_mutex_);
-#if PRIME_NETWORKING
-            if ( network_ ) trans = network_->transport();
-#endif
-        }
-        if ( trans ) transport_unregister(trans);
+        std::shared_ptr<transport> current = current_transport();
+        if ( current != local_ ) transport_unregister(current);
     }
     
     // Unregister all carriers (this calls their destructors, which set active_=false)
@@ -317,7 +309,7 @@ bool notification::forward
 
     // push to the carrier
 
-    return forward_package(pkg);
+    return current_transport()->forward(pkg);
 }
 
 ///-----------------------------------------------------------------------------
@@ -335,7 +327,7 @@ bool notification::dispatch
 
     // push to the notification queue
 
-    return dispatch_package(pkg);
+    return current_transport()->dispatch(pkg);
 }
 
 ///-----------------------------------------------------------------------------
@@ -441,8 +433,7 @@ bool notification::carrier_register
     if ( ritr == carriers->end() )   // unavailable so add it
     {
         bool res;
-        std::tie(std::ignore, res) = carriers->insert(carrier_pair(car, std::unique_ptr<carrier>(new carrier(car, log_file, opt,
-                                                                [this](const package &pkg) { shared_delivered(pkg); }))));
+        std::tie(std::ignore, res) = carriers->insert(carrier_pair(car, std::unique_ptr<carrier>(new carrier(car, log_file, opt))));
 
         return res;
     }
@@ -567,23 +558,12 @@ pkg_header notification::stamp_header
     hdr.run          = process_run();
     hdr.id           = next_package_id.fetch_add(1, std::memory_order_relaxed);
 
-#if PRIME_NETWORKING
-    // Packages on shared carriers carry this node's id and follow the hybrid logical clock
-    if ( network_active_.load(std::memory_order_acquire) && carrier_shared(car) )
-    {
-        std::lock_guard<std::mutex> lock(network_mutex_);
-
-        if ( network_ )
-            network_->stamp(hdr);
-    }
-#endif
-
     return hdr;
 }
 
 ///-----------------------------------------------------------------------------
 ///
-bool notification::forward_package
+bool notification::deliver_now
 (
     const package &pkg          ///< package to deliver, header kept as is
 )
@@ -606,7 +586,7 @@ bool notification::forward_package
 
 ///-----------------------------------------------------------------------------
 ///
-bool notification::dispatch_package
+bool notification::deliver_queued
 (
     const package &pkg          ///< package to queue, header kept as is
 )
@@ -618,64 +598,56 @@ bool notification::dispatch_package
 
 ///-----------------------------------------------------------------------------
 ///
-bool notification::transport_register
-(
-    std::shared_ptr<transport> trans    ///< application transport carrying shared carriers
-)
+std::shared_ptr<transport> notification::current_transport
+()
+const
 {
-#if PRIME_NETWORKING
-    if ( !trans || !trans->settings().valid() )
-        return false;
-
-    // Registered before taking the network lock: that lock is never held while taking carrier locks
-    carrier_register("prime.status");   // local carrier for sharing events
-
-    {
-        std::lock_guard<std::mutex> lock(network_mutex_);
-
-        if ( network_ )
-            return false;               // version 1 takes one transport at a time
-
-        network_ = std::make_unique<detail::network_engine>(*this, trans);
-        network_->start();
-        network_active_.store(true, std::memory_order_release);
-    }
-
-    return true;
-#else
-    (void)trans;
-    return false;
-#endif
+    return std::atomic_load(&transport_);
 }
 
 ///-----------------------------------------------------------------------------
-/// The engine is taken out under the lock but stopped outside it, so its thread
-/// can finish any call into this instance without waiting on the lock.
+/// The transport is attached before it becomes current, so it is ready for the first package.
+///
+bool notification::transport_register
+(
+    std::shared_ptr<transport> trans    ///< transport every package goes through from now on
+)
+{
+    if ( !trans )
+        return false;
+
+    std::lock_guard<std::mutex> lock(transport_mutex_);
+
+    if ( current_transport() != local_ )
+        return false;                   // version 1 takes one registered transport at a time
+
+    carrier_register("prime.status");   // local carrier for sharing events
+
+    if ( !trans->attach(*this) )
+        return false;
+
+    std::atomic_store(&transport_, std::move(trans));
+    return true;
+}
+
+///-----------------------------------------------------------------------------
+/// The local transport is put back first, so new packages stop reaching the old
+/// transport before it is detached. A publish already in progress keeps its own
+/// reference and finishes on the old transport.
 ///
 bool notification::transport_unregister
 (
     const std::shared_ptr<transport> &trans     ///< transport given to transport_register
 )
 {
-#if PRIME_NETWORKING
-    std::unique_ptr<detail::network_engine> engine;
+    std::lock_guard<std::mutex> lock(transport_mutex_);
 
-    {
-        std::lock_guard<std::mutex> lock(network_mutex_);
+    if ( !trans || trans == local_ || current_transport() != trans )
+        return false;
 
-        if ( !network_ || network_->transport() != trans )
-            return false;
-
-        network_active_.store(false, std::memory_order_release);
-        engine = std::move(network_);
-    }
-
-    engine->stop();
+    std::atomic_store(&transport_, local_);
+    trans->detach();
     return true;
-#else
-    (void)trans;
-    return false;
-#endif
 }
 
 ///-----------------------------------------------------------------------------
@@ -694,27 +666,7 @@ bool notification::carrier_shared
 
 ///-----------------------------------------------------------------------------
 ///
-void notification::shared_delivered
-(
-    const package &pkg                  ///< package delivered on a shared carrier
-)
-{
-#if PRIME_NETWORKING
-    if ( !network_active_.load(std::memory_order_acquire) )
-        return;
-
-    std::lock_guard<std::mutex> lock(network_mutex_);
-
-    if ( network_ )
-        network_->shared_delivered(pkg);
-#else
-    (void)pkg;
-#endif
-}
-
-///-----------------------------------------------------------------------------
-///
-uint64_t notification::clock_now
+uint64_t notification::now_us
 ()
 {
     return clock_.load(std::memory_order_acquire)->now_us();
@@ -725,9 +677,9 @@ uint64_t notification::clock_now
 void notification::publish_status
 (
     const std::string &top,             ///< event name
-    value payload                       ///< event details
+    value details                       ///< event details
 )
 {
-    package pkg(stamp_header(delivery::DISPATCH, delivery::DISPATCH, top, "prime.status", sizeof(value)), std::move(payload));
-    dispatch_package(pkg);
+    package pkg(stamp_header(delivery::DISPATCH, delivery::DISPATCH, top, "prime.status", sizeof(value)), std::move(details));
+    deliver_queued(pkg);
 }

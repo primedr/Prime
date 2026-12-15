@@ -20,6 +20,7 @@
 #include "prime_frame.h"
 #include "prime_package.h"
 #include "prime_services.h"
+#include "prime_transport.h"
 #include "prime_value.h"
 
 #include <condition_variable>
@@ -37,19 +38,19 @@
 namespace prime
 {
 
-class notification;
+class remote_transport;
 
 namespace detail
 {
 
 ///-----------------------------------------------------------------------------
-/// @brief   Shares a notification instance's shared carriers over one transport.
+/// @brief   The sharing machinery inside a remote_transport.
 ///
-/// Created by notification::transport_register and destroyed by
-/// transport_unregister. It runs one thread. Transport reports only queue work
-/// and wake that thread; everything else (encoding, sending, decoding,
-/// delivering, events) happens on it. The engine's own lock is only held for
-/// queue operations, never while calling into the notification instance.
+/// Created when a remote transport is attached and stopped when it is detached.
+/// It runs one thread. Transport reports only queue work and wake that thread;
+/// everything else (encoding, sending, decoding, delivering, events) happens on
+/// it. The engine's own lock is only held for queue operations, never while
+/// calling the delivery target or the transport.
 ///
 class network_engine
 {
@@ -62,29 +63,22 @@ class network_engine
     //-------------------------------------------------------------------------
 
     /// @brief Constructor – reads the transport's settings and authenticator
-    network_engine ( notification &owner, std::shared_ptr<prime::transport> trans );
+    network_engine ( delivery_target &target, remote_transport &trans );
     /// @brief Destructor – stops the engine if still running
     ~network_engine ();
 
-    /// @brief Connect to the transport and start the engine thread
+    /// @brief Start the engine thread
     void start ();
-    /// @brief Disconnect from the transport and stop; no reports are handled afterwards
+    /// @brief Stop the engine thread; reports arriving afterwards are ignored
     void stop ();
 
     /// @brief This node's id
     const std::string& node_id () const noexcept;
-    /// @brief The transport being shared over
-    const std::shared_ptr<prime::transport>& transport () const noexcept;
 
     /// @brief Stamp a package being published locally on a shared carrier: origin and hybrid logical clock
     void stamp ( pkg_header &hdr );
-    /// @brief A package was delivered on a shared carrier; send it if it was published here
-    void shared_delivered ( const package &pkg );
-
-    private:
-    //-------------------------------------------------------------------------
-
-    class sink;
+    /// @brief Queue a package published here on a shared carrier for sending
+    void send_later ( const package &pkg );
 
     /// @brief The transport's network is up
     void on_opened ();
@@ -94,6 +88,9 @@ class network_engine
     void on_received ( const uint8_t *data, size_t len );
     /// @brief The transport reported an error
     void on_error ( int code, const std::string &what );
+
+    private:
+    //-------------------------------------------------------------------------
 
     /// @brief Engine thread
     void thread_entry ();
@@ -116,12 +113,11 @@ class network_engine
 
     using package_key = std::tuple<std::string, uint64_t, uint64_t>;    ///< (origin, run, id)
 
-    notification                            &owner_;        ///< notification instance being shared
-    std::shared_ptr<prime::transport>        transport_;    ///< transport carrying frames
+    delivery_target                         &target_;       ///< notification instance being shared
+    remote_transport                        &transport_;    ///< transport carrying frames
     std::shared_ptr<prime::authenticator>    auth_;         ///< transport's authenticator, or null
     transport_settings                       settings_;     ///< settings read at registration
     std::string                              node_id_;      ///< this node's id
-    std::shared_ptr<sink>                    sink_;         ///< receives transport reports
 
     std::thread                              thread_;       ///< engine thread
     std::mutex                               mutex_;        ///< protects the members below

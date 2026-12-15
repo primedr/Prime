@@ -18,49 +18,12 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <prime_services.h>
-#include <prime_hmac_authenticator.h>
 
-#include <atomic>
 #include <chrono>
-#include <memory>
 #include <string>
 #include <thread>
-#include <vector>
 
 using namespace prime;
-
-// ────────────────────────────────────────────────────────────────────────────────
-// Helpers
-// ────────────────────────────────────────────────────────────────────────────────
-
-/// A transport whose protected reports can be triggered by the test
-class test_transport : public transport
-{
-    public:
-    bool   send(const uint8_t*, size_t) noexcept override { return true; }
-    size_t max_frame_size() const noexcept override { return 1024; }
-    bool   encrypted() const noexcept override { return false; }
-
-    void report_opened() { opened(); }
-    void report_closed() { closed(); }
-    void report_received(const std::vector<uint8_t>& frame) { received(frame.data(), frame.size()); }
-    void report_error(int code, const std::string& what) { error(code, what); }
-};
-
-/// A sink that counts what it is told
-struct counting_sink : public detail::transport_sink
-{
-    std::atomic<int> opened{0};
-    std::atomic<int> closed{0};
-    std::atomic<int> received{0};
-    std::atomic<int> errors{0};
-    size_t last_len = 0;
-
-    void transport_opened() noexcept override { ++opened; }
-    void transport_closed() noexcept override { ++closed; }
-    void transport_received(const uint8_t*, size_t len) noexcept override { ++received; last_len = len; }
-    void transport_error(int, const std::string&) noexcept override { ++errors; }
-};
 
 // ────────────────────────────────────────────────────────────────────────────────
 // Timestamper
@@ -122,85 +85,4 @@ TEST_CASE("transport_settings rejects unusable values", "[services][settings]")
     s = transport_settings{}; s.sync_timeout_us = 0;                 REQUIRE_FALSE(s.valid());
     s = transport_settings{}; s.dedupe_us = 0;                       REQUIRE_FALSE(s.valid());
     s = transport_settings{}; s.limits.max_depth = 0;                REQUIRE_FALSE(s.valid());
-}
-
-// ────────────────────────────────────────────────────────────────────────────────
-// Transport
-// ────────────────────────────────────────────────────────────────────────────────
-
-TEST_CASE("transport carries settings and an authenticator", "[services][transport]")
-{
-    test_transport t;
-    REQUIRE(t.ordered());
-    REQUIRE(t.authenticator() == nullptr);
-
-    t.settings().node_id  = "kitchen-tablet";
-    t.settings().encoding = frame_encoding::JSON;
-    REQUIRE(t.settings().node_id == "kitchen-tablet");
-    REQUIRE(t.settings().encoding == frame_encoding::JSON);
-
-    auto auth = std::make_shared<hmac_authenticator>("token-for-transport-test");
-    t.authenticator(auth);
-    REQUIRE(t.authenticator() == auth);
-
-    t.authenticator(nullptr);
-    REQUIRE(t.authenticator() == nullptr);
-}
-
-TEST_CASE("transport reports reach an attached sink only", "[services][transport]")
-{
-    test_transport t;
-    auto sink = std::make_shared<counting_sink>();
-
-    // Not attached: reports are ignored
-    t.report_opened();
-    REQUIRE(sink->opened == 0);
-    REQUIRE_FALSE(detail::transport_access::attached(t));
-
-    detail::transport_access::attach(t, sink);
-    REQUIRE(detail::transport_access::attached(t));
-
-    t.report_opened();
-    t.report_received({1, 2, 3});
-    t.report_error(7, "oops");
-    t.report_closed();
-
-    REQUIRE(sink->opened == 1);
-    REQUIRE(sink->received == 1);
-    REQUIRE(sink->last_len == 3);
-    REQUIRE(sink->errors == 1);
-    REQUIRE(sink->closed == 1);
-
-    // Detached: further reports are ignored
-    detail::transport_access::detach(t);
-    REQUIRE_FALSE(detail::transport_access::attached(t));
-    t.report_opened();
-    t.report_received({4});
-    REQUIRE(sink->opened == 1);
-    REQUIRE(sink->received == 1);
-}
-
-TEST_CASE("transport reports from many threads while detaching are safe", "[services][transport]")
-{
-    test_transport t;
-    auto sink = std::make_shared<counting_sink>();
-    detail::transport_access::attach(t, sink);
-
-    std::atomic<bool> running{true};
-    std::vector<std::thread> reporters;
-
-    for (int i = 0; i < 4; ++i)
-        reporters.emplace_back([&] { while (running) t.report_received({0}); });
-
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    detail::transport_access::detach(t);
-    const int after_detach = sink->received;
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-
-    running = false;
-    for (auto& r : reporters) r.join();
-
-    REQUIRE(after_detach > 0);
-    // Reports already in flight when detach returned may still land, but no more than one per thread
-    REQUIRE(sink->received <= after_detach + 4);
 }

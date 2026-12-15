@@ -35,10 +35,9 @@ carrier::carrier
 (
     const std::string &car,         ///< carrier name
     std::ofstream &file,            ///< log file output stream
-    const carrier_options &opt,     ///< options chosen at registration
-    share_hook hook                 ///< receives every delivered package when the carrier is shared
+    const carrier_options &opt      ///< options chosen at registration
 )
-: name(car), options_(opt), share_hook_(opt.shared ? std::move(hook) : share_hook{}), shutdown(false), is_logging(false), is_history(false), log_file(file)
+: name(car), options_(opt), shutdown(false), is_logging(false), is_history(false), log_file(file)
 {
     thread = std::make_unique<std::thread>(&carrier::thread_entry, this);
 }
@@ -167,12 +166,6 @@ void carrier::forward
         if (sitr != top_map.end())
         {
             deliver(*sitr->second, pkg, late);
-        }
-        
-        // Hand the package to sharing, whether or not anyone here is listening
-        if (share_hook_)
-        {
-            share_hook_(pkg);
         }
     }
     catch (...)
@@ -460,12 +453,6 @@ void carrier::thread_entry
                 catch (...)
                 {
                 }
-            }
-            
-            // Hand the package to sharing, whether or not anyone here is listening
-            if (share_hook_)
-            {
-                share_hook_(dgram.second);
             }
         }
     }

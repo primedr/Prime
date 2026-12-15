@@ -24,6 +24,7 @@
 #include "prime_connection.h"
 #include "prime_any.h"
 #include "prime_services.h"
+#include "prime_transport.h"
 #include "prime_value.h"
 
 #include <filesystem>
@@ -42,21 +43,14 @@
 namespace prime
 {
 
-namespace detail
-{
-    class network_engine;
-}
-
 ///-----------------------------------------------------------------------------
 /// @brief   Front-end interface for sending/receiving notifications.
 ///
 /// @details See docs/Prime_Notification_User_Guide.md for a detailed description of the design and example
 /// usages.
 ///
-class notification
+class notification : private delivery_target
 {
-    friend class detail::network_engine;
-
     // @brief Not allowed to copy this object.
     notification ( const notification& ) = delete;
     // @brief Not allowed to copy this object.
@@ -140,9 +134,9 @@ class notification
     /// @brief Return to the system clock
     void timestamper_unregister ();
 
-    /// @brief Start sharing shared carriers over the application's transport; false if one is already registered or its settings are invalid
+    /// @brief Use the given transport for every package from now on (a remote_transport starts sharing); false if one is already registered or it refuses
     bool transport_register ( std::shared_ptr<transport> trans );
-    /// @brief Stop sharing over the given transport; false if it isn't the registered one
+    /// @brief Return to the local transport; false if the given transport isn't the registered one
     bool transport_unregister ( const std::shared_ptr<transport> &trans );
     
     private:
@@ -155,18 +149,21 @@ class notification
     pkg_header stamp_header ( delivery org, delivery dst, const std::string &top, const std::string &car, size_t p_size=0 );
     /// @brief Next timestamp: the timestamper's time, but never earlier than the previous one plus 1 µs
     uint64_t next_timestamp ();
+    /// @brief The transport packages currently go through
+    std::shared_ptr<transport> current_transport () const;
+
+    // delivery_target: what the current transport may do with this instance
+
     /// @brief Deliver a package, keeping its header, to its carrier now
-    bool forward_package ( const package &pkg );
+    bool deliver_now ( const package &pkg ) override;
     /// @brief Queue a package, keeping its header, for delivery on its carrier's thread
-    bool dispatch_package ( const package &pkg );
+    bool deliver_queued ( const package &pkg ) override;
     /// @brief True if the carrier exists and is registered as shared
-    bool carrier_shared ( const std::string &car );
-    /// @brief Hand a package delivered on a shared carrier to sharing
-    void shared_delivered ( const package &pkg );
+    bool carrier_shared ( const std::string &car ) override;
     /// @brief Current time from the timestamper, without issuing a timestamp
-    uint64_t clock_now ();
+    uint64_t now_us () override;
     /// @brief Publish a sharing event on the local prime.status carrier
-    void publish_status ( const std::string &top, value payload );
+    void publish_status ( const std::string &top, value details ) override;
     
     using carrier_map = std::map<std::string,std::unique_ptr<carrier>>;   ///< define a carrier map type
     using carrier_pair = std::pair<std::string,std::unique_ptr<carrier>>; ///< define a carrier pair type
@@ -193,9 +190,9 @@ class notification
     std::mutex                                  clock_mutex_;       ///< protects clocks_
     std::atomic<uint64_t>                       last_stamp_{0};     ///< most recent timestamp issued
 
-    std::unique_ptr<detail::network_engine>     network_;           ///< sharing engine while a transport is registered
-    std::mutex                                  network_mutex_;     ///< protects network_ (held only briefly, never while stopping the engine)
-    std::atomic<bool>                           network_active_{false};    ///< true while a transport is registered
+    std::shared_ptr<transport>                  local_;             ///< the default local transport
+    std::shared_ptr<transport>                  transport_;         ///< current transport (read and replaced with the atomic shared_ptr functions)
+    std::mutex                                  transport_mutex_;   ///< serialises transport_register and transport_unregister
     
     static std::shared_ptr<notification>    def_instance;       ///< Default instance of the notification system
 };

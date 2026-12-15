@@ -16,7 +16,7 @@
 /// WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 #include "prime_network_engine.h"
-#include "prime_notification.h"
+#include "prime_remote_transport.h"
 
 #include <chrono>
 #include <cstdio>
@@ -54,71 +54,16 @@ std::string random_node_id
 }
 
 ///-----------------------------------------------------------------------------
-/// Receives the transport's reports and passes them to the engine while it is
-/// attached. Detaching takes the same lock, so once detach() returns no report
-/// can reach the engine.
-///
-class network_engine::sink : public transport_sink
-{
-    public:
-    //-------------------------------------------------------------------------
-
-    /// @brief Constructor
-    explicit sink ( network_engine *engine ) : engine_(engine) {}
-
-    /// @brief Stop passing reports to the engine
-    void detach ()
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        engine_ = nullptr;
-    }
-
-    /// @brief The transport's network is up
-    void transport_opened () noexcept override
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if ( engine_ ) engine_->on_opened();
-    }
-
-    /// @brief The transport's network is down
-    void transport_closed () noexcept override
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if ( engine_ ) engine_->on_closed();
-    }
-
-    /// @brief A frame arrived
-    void transport_received ( const uint8_t *data, size_t len ) noexcept override
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if ( engine_ ) engine_->on_received(data, len);
-    }
-
-    /// @brief The transport reported an error
-    void transport_error ( int code, const std::string &what ) noexcept override
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if ( engine_ ) engine_->on_error(code, what);
-    }
-
-    private:
-    //-------------------------------------------------------------------------
-
-    std::mutex       mutex_;            ///< protects engine_
-    network_engine  *engine_;           ///< engine to report to, or null once detached
-};
-
-///-----------------------------------------------------------------------------
 ///
 network_engine::network_engine
 (
-    notification &owner,                        ///< notification instance to share
-    std::shared_ptr<prime::transport> trans     ///< application transport
+    delivery_target &target,                    ///< notification instance to share
+    remote_transport &trans                     ///< transport carrying frames
 )
-: owner_(owner),
-  transport_(std::move(trans)),
-  auth_(transport_->authenticator()),
-  settings_(transport_->settings()),
+: target_(target),
+  transport_(trans),
+  auth_(trans.authenticator()),
+  settings_(trans.settings()),
   node_id_(settings_.node_id.empty() ? random_node_id() : settings_.node_id)
 {
 }
@@ -136,9 +81,7 @@ network_engine::~network_engine
 void network_engine::start
 ()
 {
-    sink_ = std::make_shared<sink>(this);
     thread_ = std::thread(&network_engine::thread_entry, this);
-    transport_access::attach(*transport_, sink_);
 }
 
 ///-----------------------------------------------------------------------------
@@ -146,12 +89,6 @@ void network_engine::start
 void network_engine::stop
 ()
 {
-    if ( sink_ )
-    {
-        transport_access::detach(*transport_);
-        sink_->detach();
-    }
-
     {
         std::lock_guard<std::mutex> lock(mutex_);
         stopping_ = true;
@@ -170,15 +107,6 @@ const std::string& network_engine::node_id
 const noexcept
 {
     return node_id_;
-}
-
-///-----------------------------------------------------------------------------
-///
-const std::shared_ptr<prime::transport>& network_engine::transport
-()
-const noexcept
-{
-    return transport_;
 }
 
 ///-----------------------------------------------------------------------------
@@ -208,17 +136,11 @@ void network_engine::stamp
 
 ///-----------------------------------------------------------------------------
 ///
-void network_engine::shared_delivered
+void network_engine::send_later
 (
-    const package &pkg              ///< package just delivered on a shared carrier
+    const package &pkg              ///< package published here on a shared carrier
 )
 {
-    const pkg_header &hdr = pkg.header();
-
-    // Only packages published here are sent; received ones came from the network
-    if ( hdr.origin != node_id_ || hdr.has(pkg_flag::SYNC_REPLY) )
-        return;
-
     {
         std::lock_guard<std::mutex> lock(mutex_);
 
@@ -246,7 +168,7 @@ void network_engine::on_opened
         std::lock_guard<std::mutex> lock(mutex_);
         open_  = true;
         flush_ = true;
-        events_.emplace_back("transport_opened", value::map_t{ { "encrypted", value(transport_->encrypted()) } });
+        events_.emplace_back("transport_opened", value::map_t{ { "encrypted", value(transport_.encrypted()) } });
     }
 
     wake_.notify_one();
@@ -352,10 +274,10 @@ void network_engine::thread_entry
             flush_  = false;
         }
 
-        // Nothing below holds the engine lock, so calls into the notification instance are safe
+        // Nothing below holds the engine lock, so calls to the delivery target and transport are safe
 
         for ( auto &ev : events )
-            owner_.publish_status(ev.first, std::move(ev.second));
+            target_.publish_status(ev.first, std::move(ev.second));
 
         for ( const auto &bytes : inbound )
             handle_frame(bytes);
@@ -366,7 +288,7 @@ void network_engine::thread_entry
         if ( is_open && (flush || !offline_.empty()) )
             flush_offline();
 
-        const uint64_t now = owner_.clock_now();
+        const uint64_t now = target_.now_us();
 
         if ( now < last_prune_ || now - last_prune_ >= PRUNE_INTERVAL )
         {
@@ -382,7 +304,7 @@ void network_engine::thread_entry
         }
 
         for ( auto &ev : late_events )
-            owner_.publish_status(ev.first, std::move(ev.second));
+            target_.publish_status(ev.first, std::move(ev.second));
     }
 }
 
@@ -414,7 +336,7 @@ void network_engine::handle_frame
     if ( hdr.origin == node_id_ )
         return;
 
-    if ( seen_before(hdr, owner_.clock_now()) )
+    if ( seen_before(hdr, target_.now_us()) )
     {
         post_event("dropped", value::map_t{ { "reason", value("duplicate") }, { "carrier", value(hdr.carrier) } });
         return;
@@ -427,14 +349,14 @@ void network_engine::handle_frame
     if ( !to.empty() && to != node_id_ )
         return;
 
-    if ( !owner_.carrier_shared(hdr.carrier) )
+    if ( !target_.carrier_shared(hdr.carrier) )
     {
         post_event("dropped", value::map_t{ { "reason", value("not_shared") }, { "carrier", value(hdr.carrier) } });
         return;
     }
 
     note_timestamp(hdr.carrier, hdr.timestamp_us);
-    owner_.dispatch_package(pkg);
+    target_.deliver_queued(pkg);
 }
 
 ///-----------------------------------------------------------------------------
@@ -463,14 +385,14 @@ bool network_engine::send_package
         return true;
     }
 
-    if ( bytes.size() > transport_->max_frame_size() )
+    if ( bytes.size() > transport_.max_frame_size() )
     {
         post_event("send_failed", value::map_t{ { "reason", value("too_large") },
                                                 { "carrier", value(hdr.carrier) }, { "topic", value(hdr.topic) } });
         return true;
     }
 
-    return transport_->send(bytes.data(), bytes.size());
+    return transport_.send(bytes.data(), bytes.size());
 }
 
 ///-----------------------------------------------------------------------------

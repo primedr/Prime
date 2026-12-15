@@ -1,6 +1,6 @@
 # Prime networking: requirements
 
-Draft for review · Revision 9 · Dec 14, 2026
+Draft for review · Revision 10 · Dec 15, 2026
 
 The design that meets these requirements is `Prime_networking_design.md`, and the work is ordered in `Prime_networking_implementation_plan.md`. Appendix A lists findings in the current code that affect them.
 
@@ -17,7 +17,8 @@ The model follows the principle Prime already uses locally: **a notification is 
 In short:
 
 - Carriers are local by default. A carrier registered as shared sends to the network and accepts from it.
-- Prime never sets up networking. The application supplies a transport object that connects, moves frames and, if wanted, encrypts them. The transport also carries the sharing settings and, optionally, an authenticator that proves frames come from a trusted sender.
+- Every package a store publishes goes through the store's transport. The default `local_transport` delivers locally, exactly as Prime does today. Registering a `remote_transport` delivers locally and also shares with other stores.
+- Prime never sets up networking. The application derives its own class from `remote_transport` and supplies the part that connects, moves frames and, if wanted, encrypts them. The transport also carries the sharing settings and, optionally, an authenticator that proves frames come from a trusted sender.
 - Every store keeps each topic's history in timestamp order, so stores that have received the same packages hold the same history and the same current values.
 - When a store starts or reconnects, an internal protocol discovers the other stores, and each shared carrier gets its current values from the oldest store that shares it.
 
@@ -32,8 +33,9 @@ In short:
 | Package id | A number identifying a package uniquely within its origin, used to drop duplicates. |
 | Timestamp | The time a package was first published, in microseconds. History is ordered by it. |
 | Frame | One package turned into bytes for the network: a short prefix, the envelope, and the authentication code if the transport has an authenticator. The transport moves it as one block of bytes. |
-| Transport | The application's object that moves frames between nodes, holds the sharing settings and optionally an authenticator. |
-| Authenticator | An optional object, attached to the transport, that adds a code to each outgoing frame and checks it on incoming frames. |
+| Transport | The object every published package goes through. `local_transport` (the default) delivers locally; a `remote_transport` delivers locally and shares with other stores. |
+| Remote transport | Prime's sharing transport. The application derives from it and implements how frames are sent; it carries the sharing settings and optionally an authenticator. |
+| Authenticator | An optional object, attached to a remote transport, that adds a code to each outgoing frame and checks it on incoming frames. |
 | Timestamper | An optional object giving Prime the current time. |
 | `prime.link` | Prime's internal shared carrier for discovery, synchronisation and heartbeats. |
 | `prime.status` | A local carrier on which Prime publishes sharing events. Never shared. |
@@ -60,19 +62,22 @@ The whole addition to `notification`:
 bool carrier_register(const std::string& car, carrier_options opt = {});   // changed: opt.shared
 void timestamper_register(std::shared_ptr<timestamper> ts);
 void timestamper_unregister();
-bool transport_register(std::shared_ptr<transport> t);                       // sharing starts
-bool transport_unregister(const std::shared_ptr<transport>& t);              // sharing stops
-std::vector<peer_info> peer_list() const;
+bool transport_register(std::shared_ptr<transport> t);           // replaces the default local transport
+bool transport_unregister(const std::shared_ptr<transport>& t);  // back to the local transport
 ```
 
-Plus the service classes in `prime_core`: `timestamper`, `transport` (with its settings and optional authenticator), `authenticator`, and the ready-made `hmac_authenticator`.
+Plus the classes:
+- in `prime_notification`: `transport` (abstract), `local_transport` (the default), `remote_transport` (sharing; the application derives from it), and `delivery_target`, the small interface a notification instance gives its transport;
+- in `prime_core`: `timestamper`, `authenticator`, `transport_settings`, and the ready-made `hmac_authenticator`.
+
+The peer list is read from the remote transport: `remote_transport::peers()`.
 
 ## 5. Responsibilities
 
 | Concern | Prime provides | The application provides |
 | --- | --- | --- |
 | What is shared | The `shared` carrier option | Which carriers to share |
-| Networking | The abstract `transport` class and a loopback transport for tests | Its own transport: connecting, addresses, reconnecting, encryption, topology |
+| Networking | `transport`, `local_transport`, `remote_transport`, and a loopback remote transport for tests | Its own transport: connecting, addresses, reconnecting, encryption, topology |
 | Trust | The `authenticator` interface and `hmac_authenticator` | Whether to use one, and the token |
 | Time | The `timestamper` interface and the system clock default | Optionally a better time source |
 | Payloads | `prime::value`, built-in codecs and a codec registry | Codecs for its own types, or sending `prime::value` |
@@ -131,19 +136,25 @@ Everything from the network is untrusted. Decoders enforce limits on size, nesti
 ### 6.3 Transport, settings and authenticator (T)
 
 **T1. Transport class.** *(Must)*
-`prime_core` defines an abstract `transport`. Prime calls `send(frame)` (must not block), and asks for `max_frame_size()`, `encrypted()` and `ordered()`. The application's transport reports `opened()`, `closed()`, `received(frame)` and `error(code, text)` through protected calls, from any thread. The transport owns connecting, addresses, reconnecting, encryption and topology.
+`prime_notification` defines an abstract `transport` that every published package goes through: `forward(package)` delivers in the caller's thread and `dispatch(package)` delivers on the carrier's thread. A notification instance attaches its transport to itself through `delivery_target`, a small interface for delivering into carriers, so the transport needs no special access to `notification`.
+
+**T1a. Local transport.** *(Must)*
+`local_transport` is the default transport. It delivers exactly as Prime does today and has no other behaviour. `transport_unregister` returns to it.
+
+**T1b. Remote transport.** *(Must)*
+`remote_transport` delivers locally like `local_transport` and also shares packages on shared carriers. The application derives from it and implements `send(frame)` (must not block), `max_frame_size()`, `encrypted()` and optionally `ordered()`, and reports `opened()`, `closed()`, `received(frame)` and `error(code, text)` through protected calls, from any thread. The derived class owns connecting, addresses, reconnecting, encryption and topology.
 
 **T2. Transport settings.** *(Must)*
-The transport carries the sharing settings, with documented defaults: node id (random if empty), frame encoding (CBOR or JSON), queue size, decode limits, discovery window, heartbeat interval, peer timeout, synchronisation timeout and duplicate-memory duration. Prime reads them when the transport is registered and rejects invalid settings by refusing the registration.
+A remote transport carries the sharing settings, with documented defaults: node id (random if empty), frame encoding (CBOR or JSON), queue size, decode limits, discovery window, heartbeat interval, peer timeout, synchronisation timeout and duplicate-memory duration. Prime reads them when the transport is registered and refuses the registration if they are invalid.
 
 **T3. Authenticator on the transport.** *(Must)*
-`prime_core` defines an abstract `authenticator` (code size, sign, verify). An application may attach one to its transport. Prime then signs every outgoing frame before `send` and verifies every incoming frame before accepting it; frames that fail are dropped and reported. With none attached, frames carry no code and Prime accepts whatever the transport delivers.
+`prime_core` defines an abstract `authenticator` (code size, sign, verify). An application may attach one to its remote transport. Prime then signs every outgoing frame before `send` and verifies every incoming frame before accepting it; frames that fail are dropped and reported. With none attached, frames carry no code and Prime accepts whatever the transport delivers.
 
 **T4. Ready-made HMAC authenticator.** *(Should)*
 `hmac_authenticator`, built from a token string, signs frames with HMAC-SHA256 truncated to 16 bytes, using a key derived once from the token with PBKDF2 (200,000 iterations, fixed: about 0.3 s once on a desktop, longer on a phone). SHA-256, HMAC and PBKDF2 are implemented without dependencies. The token is never sent and never written to logs, history or events.
 
 **T5. Registration and lifetime.** *(Must)*
-`transport_register` starts sharing and `transport_unregister` stops it (announcing that the store is leaving). Version 1 takes one transport at a time. After unregistering, or if the store is destroyed, calls from the transport are ignored and no callback reaches the application.
+`transport_register` replaces the local transport; registering a remote transport starts sharing. `transport_unregister` returns to the local transport and, for a remote transport, stops sharing (announcing that the store is leaving). Version 1 takes one registered transport at a time. Swapping is safe while other threads publish: a publish already in progress finishes on the transport it started with. After unregistering, or if the store is destroyed, reports from the transport are ignored and no callback reaches the application.
 
 **T6. Connection state comes from the transport.** *(Must)*
 `opened()` starts discovery and synchronisation and sends queued packages. `closed()` makes shared publishes queue. An application pausing in the background closes its transport and reopens it on return; Prime then rediscovers and catches up.
@@ -152,7 +163,7 @@ The transport carries the sharing settings, with documented defaults: node id (r
 Prime contains no encryption. `encrypted()` is reported in events so an application can see whether frames are protected.
 
 **T8. Loopback transport.** *(Must)*
-A ready-made transport connecting several stores in one process, for tests and examples, able to add delay, drop, duplicate and reorder frames, disconnect a store, and run deterministically under test control.
+A ready-made remote transport connecting several stores in one process, for tests and examples, able to add delay, drop, duplicate and reorder frames, disconnect a store, and run deterministically under test control.
 
 ### 6.4 Sharing behaviour (L)
 
@@ -194,7 +205,7 @@ For each shared carrier, the oldest store that shares it (earliest start time, t
 After discovery, and whenever a carrier is registered as shared later, each shared carrier asks the oldest peer for current values newer than the newest it holds. A peer that doesn't share the carrier says so, and the carrier asks the next oldest; if none shares it, the carrier is synchronised with nothing. Replies are ordinary packages on the carrier with their original headers, marked as replies for the requester; other stores ignore them. The carrier's own publishes are queued until it is synchronised.
 
 **D5. Peer list.** *(Must)*
-`peer_list()` returns the stores currently known: node id, start time, last heard. Changes raise events. It is informative only.
+`remote_transport::peers()` returns the stores currently known: node id, start time, last heard. Changes raise events. It is informative only.
 
 **D6. Heartbeats and leaving.** *(Must)*
 Each store sends a heartbeat at the configured interval. A peer not heard from within the timeout is dropped. A store announces leaving when its transport is unregistered.
@@ -268,10 +279,11 @@ Examples in the style of the existing ones (basic sharing, a late joiner, reconn
 7. A hybrid logical clock always applies on shared carriers.
 8. Late arrivals are always delivered, flagged `late`.
 9. Start-up: discovery per store, synchronisation per carrier from the oldest store.
-10. The application sets up networking; settings and the optional authenticator belong to the transport.
+10. The application sets up networking; settings and the optional authenticator belong to the remote transport.
 11. Prime ships `hmac_authenticator` as its ready-made authenticator.
 12. New calls return `bool`; details go out as events.
 13. Discovery continues in real time after the initial window (default 2 seconds); a peer found later triggers synchronisation for carriers that had no one to synchronise with.
+14. **All delivery goes through a transport.** `notification` hands every published package to its current transport. `local_transport` is the default and does what Prime does today; `remote_transport` adds sharing and is what the application derives from. `notification` reaches carriers for its transport only through `delivery_target`, with no friend classes. Sharing sends a package when it is published, not after local delivery, so carriers need no sharing hook.
 
 ---
 

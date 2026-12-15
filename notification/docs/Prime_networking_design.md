@@ -1,8 +1,8 @@
 # Prime networking: design
 
-Draft for review · Revision 3 · Dec 14, 2026
+Draft for review · Revision 4 · Dec 15, 2026
 
-This design meets `Prime_networking_requirements.md` (revision 9). Requirement ids are in brackets. `Prime_networking_implementation_plan.md` orders the work.
+This design meets `Prime_networking_requirements.md` (revision 10). Requirement ids are in brackets. `Prime_networking_implementation_plan.md` orders the work.
 
 ---
 
@@ -18,12 +18,12 @@ notification& pn = notification::default_instance();
 pn.carrier_register("game", { /*shared=*/ true });
 pn.carrier_register("ui");                                       // local, as today
 
-// 2. Build the application's transport: its own networking, its settings, an optional authenticator.
-auto net = std::make_shared<my_transport>(/* the app's address, TLS, … */);
+// 2. Build the application's remote transport: its own networking, settings, optional authenticator.
+auto net = std::make_shared<my_transport>(/* the app's address, TLS, … */);   // derives from remote_transport
 net->settings().encoding = frame_encoding::CBOR;                  // optional; defaults are sensible
 net->authenticator(std::make_shared<hmac_authenticator>("long-random-token"));   // optional
 
-// 3. Register it. Sharing starts in the background.
+// 3. Register it in place of the default local transport. Sharing starts in the background.
 pn.transport_register(net);
 
 // Publishing and receiving are exactly as today.
@@ -31,14 +31,14 @@ pn.dispatch("game", "player/hp", int64_t(17));                   // also reaches
 pn.bind("game", "player/hp", make_handle(&Hud::on_hp, hud));     // also hears other applications
 
 // Optional: who else is there, and what is happening.
-auto peers = pn.peer_list();
+auto peers = net->peers();
 pn.bind("prime.status", "peer_joined", make_handle(&Lobby::on_peer, lobby));
 
-// Stop sharing. Prime carries on locally.
+// Back to the local transport. Prime carries on locally.
 pn.transport_unregister(net);
 ```
 
-The complete addition to `notification` [§4 of the requirements]:
+The complete addition to `notification`:
 
 ```cpp
 bool carrier_register(const std::string& car, carrier_options opt = {});   // changed
@@ -46,13 +46,21 @@ void timestamper_register(std::shared_ptr<timestamper> ts);
 void timestamper_unregister();
 bool transport_register(std::shared_ptr<transport> t);
 bool transport_unregister(const std::shared_ptr<transport>& t);
-std::vector<peer_info> peer_list() const;
 
 struct carrier_options { bool shared = false; };
-struct peer_info { std::string node; uint64_t start_us = 0; uint64_t last_heard_us = 0; };
 ```
 
-Everything else in this document is internal.
+**How delivery is structured.** Every package a store publishes goes through the store's current transport:
+
+```
+ forward / dispatch ──► notification (stamps the header) ──► transport ─┬─► local delivery (delivery_target)
+                                                                         └─► network (remote_transport only)
+ network ──► remote_transport ──► local delivery (delivery_target)
+```
+
+- `local_transport`, the default, only delivers locally, exactly as Prime does today.
+- `remote_transport` delivers locally too, and also sends packages on shared carriers, receives other stores' packages, and runs the start-up protocol.
+- `notification` gives its transport a `delivery_target` (section 3.4), so the transport needs no friend access to `notification`.
 
 ## 2. Existing issues fixed first
 
@@ -105,7 +113,9 @@ public:
 
 SHA-256, HMAC and PBKDF2 are in `prime_crypto.h/.cpp`, written from FIPS 180-4, RFC 2104 and RFC 8018. `hmac_authenticator` uses 200,000 PBKDF2 iterations with a fixed salt and wipes its copy of the token after deriving the key.
 
-### 3.3 Transport [T1, T2, T3, T5, T6]
+### 3.3 Transport settings [T2]
+
+`transport_settings` and `frame_encoding` stay in `prime_core` (`prime_services.h`), next to the timestamper and authenticator:
 
 ```cpp
 enum class frame_encoding : uint8_t { CBOR = 1, JSON = 2 };
@@ -116,49 +126,77 @@ struct transport_settings
     frame_encoding encoding            = frame_encoding::CBOR;
     size_t         queue_size          = 10'000;   // inbound, outbound and offline, each
     decode_limits  limits;                         // depth, string length, items, total size
-    uint64_t       discovery_window_us = 2'000'000;  // initial phase only; discovery continues afterwards
+    uint64_t       discovery_window_us = 2'000'000;   // initial phase only; discovery continues afterwards
     uint64_t       heartbeat_us        = 1'000'000;
     uint64_t       peer_timeout_us     = 5'000'000;
     uint64_t       sync_timeout_us     = 5'000'000;
     uint64_t       dedupe_us           = 600'000'000;
-};
 
-class transport
-{
-public:
-    virtual ~transport();
-
-    // Configuration, read when the transport is registered
-    transport_settings&       settings() noexcept;
-    const transport_settings& settings() const noexcept;
-    void authenticator(std::shared_ptr<prime::authenticator> a) noexcept;   // optional
-    std::shared_ptr<prime::authenticator> authenticator() const noexcept;
-
-    // The application implements these; Prime calls them
-    virtual bool   send(const uint8_t* data, size_t len) noexcept = 0;   // one whole frame; must not block
-    virtual size_t max_frame_size() const noexcept = 0;
-    virtual bool   encrypted() const noexcept = 0;
-    virtual bool   ordered() const noexcept { return true; }
-
-protected:
-    // The application's transport calls these, from any thread
-    void opened() noexcept;
-    void closed() noexcept;
-    void received(const uint8_t* data, size_t len) noexcept;
-    void error(int code, const std::string& what) noexcept;
-
-private:
-    transport_settings                     settings_;
-    std::shared_ptr<prime::authenticator>  auth_;
-    std::shared_ptr<detail::transport_sink> sink_;   // set by transport_register, cleared on unregister
-    std::mutex                             sink_mutex_;
+    bool valid () const noexcept;                  // e.g. peer_timeout_us must exceed heartbeat_us
 };
 ```
 
-- `transport_register` checks the settings (for example `peer_timeout_us > heartbeat_us`) and returns `false` if they are invalid or a transport is already registered.
-- The protected calls forward to an internal sink. Once unregistered, or once the store is destroyed, they do nothing [T5].
-- `received` copies the bytes into a bounded queue and returns at once.
-- If `send` returns `false`, the frame goes back to the offline queue.
+### 3.4 Transports (`prime_notification`) [T1, T1a, T1b, T5, T6]
+
+```cpp
+/// What a notification instance offers its transport (implemented by notification)
+class delivery_target
+{
+public:
+    virtual bool     deliver_now    ( const package &pkg ) = 0;    // into its carrier, in this thread
+    virtual bool     deliver_queued ( const package &pkg ) = 0;    // through the dispatch queue
+    virtual bool     carrier_shared ( const std::string &car ) = 0;
+    virtual uint64_t now_us () = 0;                                // the registered timestamper
+    virtual void     publish_status ( const std::string &topic, value details ) = 0;   // prime.status
+};
+
+/// Every published package goes through the current transport
+class transport
+{
+public:
+    virtual ~transport() = default;
+    virtual bool attach   ( delivery_target &target ) = 0;   // on registration; false refuses it
+    virtual void detach   () = 0;                            // on unregistration
+    virtual bool forward  ( const package &pkg ) = 0;        // deliver now, in the caller's thread
+    virtual bool dispatch ( const package &pkg ) = 0;        // deliver on the carrier's thread
+};
+
+/// The default: what notification has always done
+class local_transport final : public transport { /* forward → deliver_now, dispatch → deliver_queued */ };
+
+/// Sharing: local delivery plus the network; the application derives from it
+class remote_transport : public transport
+{
+public:
+    transport_settings&                   settings () noexcept;
+    void                                  authenticator ( std::shared_ptr<prime::authenticator> a ) noexcept;
+    std::shared_ptr<prime::authenticator> authenticator () const noexcept;
+    std::vector<peer_info>                peers () const;            // phase 4
+
+    bool attach ( delivery_target &target ) final;     // checks settings, starts the engine
+    void detach () final;                              // announces leaving, stops the engine
+    bool forward  ( const package &pkg ) final;        // stamp if shared, deliver locally, send if shared
+    bool dispatch ( const package &pkg ) final;
+
+protected:
+    // The application implements these; the engine calls them from one thread
+    virtual bool   send ( const uint8_t *data, size_t len ) noexcept = 0;   // one whole frame; must not block
+    virtual size_t max_frame_size () const noexcept = 0;
+    virtual bool   encrypted () const noexcept = 0;
+    virtual bool   ordered () const noexcept;                               // default true
+
+    // The application's code calls these, from any thread
+    void opened () noexcept;
+    void closed () noexcept;
+    void received ( const uint8_t *data, size_t len ) noexcept;
+    void error ( int code, const std::string &what ) noexcept;
+};
+```
+
+- **Registration.** `transport_register(t)` registers the local `prime.status` carrier, then calls `t->attach(*this)`; if that succeeds, `t` becomes the current transport. Only one registered transport at a time, so registering while one is registered returns `false`. `transport_unregister(t)` puts the local transport back, then calls `t->detach()`.
+- **Safe swapping.** `notification` holds the current transport as a `std::shared_ptr`, read and replaced with the atomic `shared_ptr` functions. Each publish takes its own copy for the duration of the call, so a transport swapped out mid-publish stays alive until that publish finishes, and is released afterwards.
+- **Remote reports after detaching.** A remote transport's protected calls reach its engine only while it is attached (guarded by the transport's own lock), so a transport outliving its registration, or its store, is never called back.
+- **Invalid settings** make `attach` return `false`, so `transport_register` refuses the transport.
 
 ## 4. Notification changes
 
@@ -203,17 +241,20 @@ No new call. The guide recommends publishing an empty package (`pn.dispatch("gam
 
 ### 5.1 Lifetime and threads [T5, I1]
 
-`transport_register` creates an internal `network_engine` owned by the notification instance. It has one thread, woken by its queues or its next timer; timers use the timestamper. `send` is only called from that thread. `transport_unregister` sends `leave`, detaches the sink, stops the thread and destroys the engine. With `PRIME_NETWORKING=OFF`, `transport_register` returns `false` [B2].
+A remote transport owns an internal engine, created by `attach` and destroyed by `detach`. The engine runs one thread, woken by its queues or its next timer (timers use the timestamper, through `delivery_target::now_us`). The application's `send` is only called from that thread. With `PRIME_NETWORKING=OFF`, `remote_transport::attach` returns `false`, so registering one is refused [B2].
 
 ### 5.2 Sending [L1, L4, L5]
 
-When a package is delivered on a shared carrier, an internal hook copies it to the outbound queue (unless it came from the network). The engine thread then:
-1. keeps it in the offline queue if the transport is closed or the carrier is still synchronising;
-2. encodes it (section 6); no codec, or bigger than `max_frame_size()`: dropped with a `send_failed` event;
-3. appends the authenticator's code, if the transport has one;
-4. calls `send`.
+`remote_transport::forward` and `dispatch` run on the publishing thread:
+1. If the package's carrier is shared, the header gets this node's id as `origin`, and its timestamp is raised if needed by the hybrid clock: `t = max(t, newest_seen + 1)`, where `newest_seen` is the newest timestamp sent or received on that carrier [L4].
+2. The package is delivered locally through `delivery_target` (`deliver_now` or `deliver_queued`), exactly as `local_transport` would.
+3. If the carrier is shared, the package is handed to the engine's outbound queue.
 
-On shared carriers, local publishes are stamped `t = max(timestamper.now_us(), newest_seen + 1)`, where `newest_seen` is the newest timestamp sent or received on that carrier [L4].
+Sharing therefore sends a package when it is published, not after local delivery, so carriers need no sharing hook. The engine thread then:
+1. keeps the package in the offline queue if the network is closed or the carrier is still synchronising [L5, D4];
+2. encodes it (section 6); no codec, or bigger than `max_frame_size()`: dropped with a `send_failed` event;
+3. appends the authenticator's code, if there is one;
+4. calls `send`; if that returns `false`, the package stays queued and is retried.
 
 ### 5.3 Receiving [L2, L3]
 
@@ -231,7 +272,7 @@ Each drop raises a `dropped` event with its reason. Nothing is sent back to the 
 
 ### 5.3a Lock order
 
-The notification instance's network lock is held only for quick operations (stamping, handing a package to the engine, swapping the engine pointer) and never while taking a carrier lock, so sharing can't join the existing lock-order problem (E7). The engine's own lock is held only while moving items in and out of its queues; it calls into the notification instance only without it. `transport_unregister` takes the engine out under the network lock and stops it outside the lock.
+`notification` holds no lock while calling its transport. The engine's lock is held only while moving items in and out of its queues; the engine calls `delivery_target` only without it. A remote transport's own lock (guarding its engine pointer) is held only to hand a report to the engine, and `detach` takes the engine out under that lock and stops it outside it. None of these is ever held while taking a carrier lock, so sharing can't join the existing lock-order problem (E7).
 
 ### 5.4 Offline queue [L5]
 
@@ -310,7 +351,7 @@ A peer serving a request sends each topic's current value newer than `since` as 
 
 ```cpp
 auto hub = loopback_hub::create(/*deterministic=*/false, /*max_frame=*/65536, /*seed=*/1);
-auto net = hub->connect();                  // a loopback_transport, initially closed
+auto net = hub->connect();                  // a loopback_transport (a remote_transport), initially closed
 pn.transport_register(net);
 net->open();                                // reports opened(); close() reports closed()
 hub->set_faults({ /*latency_us*/ 0, /*drop*/ 0.1, /*duplicate*/ 0.0, /*reorder*/ 0.3 });
@@ -327,8 +368,8 @@ GCC 11's thread sanitizer doesn't intercept `pthread_cond_clockwait`, which libs
 
 ## 9. Build [B1, B2]
 
-- `prime_core` gains `prime_services`, `prime_crypto`, `prime_hmac_authenticator`, `prime_value`, `prime_cbor`, `prime_json`, `prime_codec`.
-- `prime_notification` gains `prime_network_engine`, `prime_frame`, `prime_loopback`.
+- `prime_core` gains `prime_services` (timestamper, authenticator, transport settings), `prime_crypto`, `prime_hmac_authenticator`, `prime_value`, `prime_cbor`, `prime_json`, `prime_codec`.
+- `prime_notification` gains `prime_transport` (`delivery_target`, `transport`, `local_transport`), `prime_remote_transport`, `prime_network_engine` (internal to the remote transport), `prime_frame`, `prime_loopback`.
 - CMake option `PRIME_NETWORKING`, on by default.
 
 ## 10. Requirements traceability
@@ -345,7 +386,8 @@ GCC 11's thread sanitizer doesn't intercept `pthread_cond_clockwait`, which libs
 | S1, S2, S5 | §6.1 |
 | S3 | §6.2 |
 | S4 | §6.3 |
-| T1–T3, T5–T7 | §3.3, §5.1 |
+| T1, T1a, T1b, T5–T7 | §1, §3.4, §5.1 |
+| T2 | §3.3 |
 | T3, T4 | §3.2 |
 | T8 | §8 |
 | L1, L4, L5 | §5.2, §5.4 |
@@ -353,6 +395,6 @@ GCC 11's thread sanitizer doesn't intercept `pthread_cond_clockwait`, which libs
 | L6 | §5.5 |
 | L7 | §3.3 settings |
 | D1–D8 | §7 |
-| I1, I2 | §5.1, §3.3 |
+| I1, I2 | §5.1, §3.4 |
 | I3 | §6.3 |
 | B1–B4, V1–V3 | implementation plan |

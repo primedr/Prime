@@ -17,7 +17,7 @@
 
 #pragma once
 
-#include "prime_services.h"
+#include "prime_remote_transport.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -43,7 +43,7 @@ class loopback_hub;
 /// open() to report that the "network" is up. Used by tests and examples, and
 /// as a model for writing a real transport.
 ///
-class loopback_transport : public transport
+class loopback_transport : public remote_transport
 {
     friend class loopback_hub;
 
@@ -53,19 +53,22 @@ class loopback_transport : public transport
     /// @brief Destructor – leaves the hub
     ~loopback_transport () override;
 
-    /// @brief Send a frame to every other open transport on the hub; false if closed or too large
-    bool send ( const uint8_t *data, size_t len ) noexcept override;
-    /// @brief Largest frame accepted
-    size_t max_frame_size () const noexcept override;
-    /// @brief Loopback frames are never encrypted
-    bool encrypted () const noexcept override;
-
     /// @brief Report the network up; frames are sent and received from now on
     void open ();
     /// @brief Report the network down; frames are neither sent nor received until reopened
     void close ();
     /// @brief True while open
     bool is_open () const noexcept;
+
+    protected:
+    //-------------------------------------------------------------------------
+
+    /// @brief Send a frame to every other open transport on the hub; false if closed or too large
+    bool send ( const uint8_t *data, size_t len ) noexcept override;
+    /// @brief Largest frame accepted
+    size_t max_frame_size () const noexcept override;
+    /// @brief Loopback frames are never encrypted
+    bool encrypted () const noexcept override;
 
     private:
     //-------------------------------------------------------------------------

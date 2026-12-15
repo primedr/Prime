@@ -30,7 +30,9 @@ target_sources(prime_notification PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_notification/src/prime_notification.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_notification/src/prime_package.h
     ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_notification/src/prime_receiver.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_notification/src/prime_remote_transport.h
     ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_notification/src/prime_topic.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_notification/src/prime_transport.h
 
     # Sources
     ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_notification/src/prime_carrier.cpp
@@ -39,7 +41,9 @@ target_sources(prime_notification PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_notification/src/prime_loopback.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_notification/src/prime_network_engine.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_notification/src/prime_notification.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_notification/src/prime_remote_transport.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_notification/src/prime_topic.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/prime_notification/src/prime_transport.cpp
 )
 
 target_include_directories(prime_notification PUBLIC

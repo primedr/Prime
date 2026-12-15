@@ -85,6 +85,8 @@ struct pkg_header
     uint8_t flags = 0;                      ///< pkg_flag values
 };
 
+class remote_transport;
+
 namespace detail
 {
     struct frame;
@@ -123,6 +125,7 @@ class package
 
     friend class carrier;
     friend class notification;
+    friend class remote_transport;
     friend struct detail::frame;
 
     /// @brief Tag selecting the constructor that takes an already type-erased payload

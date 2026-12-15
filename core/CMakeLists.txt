@@ -65,7 +65,7 @@ target_sources(prime_core_unit_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/unit_tests/prime_json_test.cpp         # JSON encoding tests
     ${CMAKE_CURRENT_SOURCE_DIR}/unit_tests/prime_codec_test.cpp        # payload codec registry tests
     ${CMAKE_CURRENT_SOURCE_DIR}/unit_tests/prime_crypto_test.cpp       # SHA-256, HMAC, PBKDF2 and authenticator tests
-    ${CMAKE_CURRENT_SOURCE_DIR}/unit_tests/prime_services_test.cpp    # timestamper and transport tests
+    ${CMAKE_CURRENT_SOURCE_DIR}/unit_tests/prime_services_test.cpp    # timestamper and transport settings tests
 )
 
 target_link_libraries(prime_core_unit_tests PRIVATE
