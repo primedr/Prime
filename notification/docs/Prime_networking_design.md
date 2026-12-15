@@ -63,6 +63,8 @@ Everything else in this document is internal.
 | E3 | `topic::notify` stops at the first receiver that throws. | Catch per receiver and continue. |
 | E4 | Template `forward` always returns `true`, even for a missing carrier. | Return `false` for a missing or inactive carrier, as the non-template overload does. (Both overloads look up the carrier without the lock; fixing that safely needs shared ownership of carriers and is left for later.) |
 | E5 | A receiver that unbinds itself during delivery deadlocks, because receivers are called with the carrier and topic locks held. | **Deferred.** Calling receivers outside the locks would let a callback run after its receiver was destroyed, which the locks currently prevent. A safe fix (deferred removal during delivery) is left for later; the guide documents the rule meanwhile. |
+| E6 | `notification::thread_shutdown` is a plain `bool` written by the destructor while the notification thread reads it (a data race found with the thread sanitizer). | Fixed in phase 2: `std::atomic<bool>`. |
+| E7 | Known, not yet fixed: a carrier thread holds its queue lock while calling receivers, so a receiver that registers or unregisters carriers can deadlock against the notification thread (reported by the thread sanitizer as a lock-order inversion; present before this work). | Deferred with E5: both need receivers to be called without holding carrier locks. |
 
 ## 3. Services (`prime_core`, `prime_services.h`)
 
@@ -171,9 +173,11 @@ struct pkg_header
     std::string origin;            // node id when sharing; empty otherwise
     uint64_t    run = 0;           // random per process start
     uint64_t    id  = 0;           // counter; (origin, run, id) is unique
-    uint8_t     flags = 0;         // late, sync_reply
+    uint8_t     flags = 0;         // pkg_flag::LATE, pkg_flag::SYNC_REPLY
 };
 ```
+
+`pkg_header::precedes(other)` compares by the ordering key and `has(flag)` tests a flag. Within one notification instance, timestamps strictly increase: each is the timestamper's time, but never earlier than the previous timestamp plus 1 µs, so a clock that jumps backwards can't reorder local packages. Stamping is lock-free (an atomic compare-and-swap for the time and an atomic counter for `id`).
 
 ### 4.2 History in timestamp order [N4, N5]
 
@@ -182,6 +186,10 @@ Each topic's history stays a `std::list<package>`, sorted by `(timestamp_us, ori
 - `history_last` returns the newest.
 - A package that sorts before the newest is late: inserted in place, flagged `late`, and delivered to receivers.
 - `history_limit` trims from the oldest end.
+- Clearing a topic's history also forgets its newest package, so the next package is current.
+- Ordering is only tracked on carriers that keep history or are shared. A plain carrier without history delivers exactly as before, with no extra work and no `late` flags.
+
+Locally published packages are always the newest when they're stamped, so local behaviour doesn't change.
 
 ### 4.3 Delivery order [N7]
 

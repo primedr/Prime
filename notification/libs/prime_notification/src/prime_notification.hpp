@@ -66,26 +66,13 @@ bool notification::forward
     delivery del                ///< response mechanism being requested
 )
 {
-    // compute the timestamp and save into the package
+    // stamp the header and save into the package
 
-    package pkg(pkg_header(timestamp(), delivery::FORWARD, del, top, car, sizeof(Tpld)), pyld);
+    package pkg(stamp_header(delivery::FORWARD, del, top, car, sizeof(Tpld)), pyld);
 
     // push to the appropriate carrier
 
-    carrier_map::iterator ritr = carriers->find(car);
-
-    if ( ritr == carriers->end() )
-    {
-        return false;
-    }
-    else if ( !ritr->second->active_.load(std::memory_order_acquire))
-    {
-        return false;
-    }
-
-    ritr->second->forward(pkg);
-
-    return true;
+    return forward_package(pkg);
 }
 
 ///-----------------------------------------------------------------------------
@@ -99,13 +86,11 @@ bool notification::dispatch
      delivery del               ///< response mechanism being requested
 )
 {
-    package pkg(pkg_header(timestamp(), delivery::DISPATCH, del, top, car, sizeof(Tpld)), pyld);
+    package pkg(stamp_header(delivery::DISPATCH, del, top, car, sizeof(Tpld)), pyld);
 
     // push to the notification queue
 
-    dispatch_queue.push(pkg);
-
-    return true;
+    return dispatch_package(pkg);
 }
 
 ///-----------------------------------------------------------------------------

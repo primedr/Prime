@@ -21,6 +21,8 @@
 #include <fstream>
 #include <iostream>
 #include <chrono>
+#include <iterator>
+#include <tuple>
 #include <utility>  // for std::move if needed later
 
 using namespace prime;
@@ -31,10 +33,11 @@ std::mutex carrier::log_mutex;
 ///
 carrier::carrier
 (
-    const std::string &car, ///< carrier name
-    std::ofstream &file     ///< log file output stream
+    const std::string &car,         ///< carrier name
+    std::ofstream &file,            ///< log file output stream
+    const carrier_options &opt      ///< options chosen at registration
 )
-: name(car), shutdown(false), is_logging(false), is_history(false), log_file(file)
+: name(car), options_(opt), shutdown(false), is_logging(false), is_history(false), log_file(file)
 {
     thread = std::make_unique<std::thread>(&carrier::thread_entry, this);
 }
@@ -157,23 +160,12 @@ void carrier::forward
         }
         
         // History storage (protected, happens even if no receivers/topic yet)
-        if (is_history)
-        {
-            std::lock_guard<std::mutex> hlock(history_mutex);
-            auto &sender_history = dgram_history[hdr.topic];  // creates entry if missing
-
-            sender_history.push_back(pkg);
-            
-            if (max_history_per_topic_ > 0 && sender_history.size() > max_history_per_topic_)
-            {
-                sender_history.pop_front();
-            }
-        }
+        const bool late = record(pkg);
         
         // Notify receivers if topic exists
         if (sitr != top_map.end())
         {
-            sitr->second->notify(pkg);
+            deliver(*sitr->second, pkg, late);
         }
     }
     catch (...)
@@ -216,6 +208,103 @@ carrier::topic_map::iterator carrier::create_topic
         std::make_unique<topic>()
     );
     return it;
+}
+
+///-----------------------------------------------------------------------------
+/// Keeps each topic's history sorted by (timestamp, origin, run, id). The usual case, a package
+/// newer than everything held, is appended without searching. Ordering is only tracked when the
+/// carrier keeps history or is shared, so plain carriers pay nothing for it.
+///
+bool carrier::record
+(
+    const package &pkg      ///< package being delivered
+)
+{
+    std::lock_guard<std::mutex> hlock(history_mutex);
+
+    if ( !is_history && !options_.shared )
+    {
+        return false;
+    }
+
+    const auto &hdr = pkg.header();
+
+    // Late if older than the newest package already seen on this topic
+
+    bool late = false;
+    auto nitr = newest_.find(hdr.topic);
+
+    if ( nitr == newest_.end() )
+    {
+        newest_.emplace(hdr.topic, order_key{hdr.timestamp_us, hdr.origin, hdr.run, hdr.id});
+    }
+    else
+    {
+        const order_key &newest = nitr->second;
+
+        late = std::tie(hdr.timestamp_us, hdr.origin, hdr.run, hdr.id)
+             < std::tie(newest.timestamp_us, newest.origin, newest.run, newest.id);
+
+        if ( !late )
+        {
+            nitr->second = order_key{hdr.timestamp_us, hdr.origin, hdr.run, hdr.id};
+        }
+    }
+
+    if ( !is_history )
+    {
+        return late;
+    }
+
+    auto &topic_history = dgram_history[hdr.topic];  // creates entry if missing
+
+    // Walk back from the newest end to the insertion point
+
+    auto pos = topic_history.end();
+
+    while ( pos != topic_history.begin() && hdr.precedes(std::prev(pos)->header()) )
+    {
+        --pos;
+    }
+
+    auto inserted = topic_history.insert(pos, pkg);
+
+    if ( late )
+    {
+        inserted->header_mutable().flags |= pkg_flag::LATE;
+    }
+
+    // Trim the oldest entries beyond the limit
+
+    if (max_history_per_topic_ > 0)
+    {
+        while (topic_history.size() > max_history_per_topic_)
+        {
+            topic_history.pop_front();
+        }
+    }
+
+    return late;
+}
+
+///-----------------------------------------------------------------------------
+///
+void carrier::deliver
+(
+    topic &tp,              ///< topic whose receivers are called
+    const package &pkg,     ///< package to deliver
+    bool late               ///< true if the package is older than the topic's current value
+)
+{
+    if ( !late )
+    {
+        tp.notify(pkg);
+        return;
+    }
+
+    package marked(pkg);
+    marked.header_mutable().flags |= pkg_flag::LATE;
+    tp.notify(marked);
 }
 
 ///-----------------------------------------------------------------------------
@@ -287,6 +376,7 @@ void carrier::history_clear
 {
     std::lock_guard<std::mutex> lock(history_mutex);
     dgram_history.clear();
+    newest_.clear();
 }
 
 ///-----------------------------------------------------------------------------
@@ -298,6 +388,7 @@ void carrier::history_clear
 {
     std::lock_guard<std::mutex> lock(history_mutex);
     dgram_history.erase(top);
+    newest_.erase(top);
 }
 
 ///-----------------------------------------------------------------------------
@@ -344,18 +435,7 @@ void carrier::thread_entry
 
             // History storage (same policy as forward)
             
-            if (is_history)
-            {
-                std::lock_guard<std::mutex> hlock(history_mutex);
-                auto &sender_history = dgram_history[hdr.topic];
-                
-                sender_history.push_back(dgram.second);
-                
-                if (max_history_per_topic_ > 0 && sender_history.size() > max_history_per_topic_)
-                {
-                    sender_history.pop_front();
-                }
-            }
+            const bool late = record(dgram.second);
 
             // Notification
             auto sitr = top_map.find(hdr.topic);
@@ -368,7 +448,7 @@ void carrier::thread_entry
                 }
                 try
                 {
-                    sitr->second->notify(dgram.second);
+                    deliver(*sitr->second, dgram.second, late);
                 }
                 catch (...)
                 {

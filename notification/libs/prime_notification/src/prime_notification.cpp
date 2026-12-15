@@ -17,9 +17,33 @@
 
 #include "prime_notification.h"
 
+#include <random>
+
 using namespace prime;
 
 std::shared_ptr<notification> notification::def_instance;
+
+namespace
+{
+
+std::atomic<uint64_t> next_package_id{1};   ///< package ids are unique within this process run
+
+///-----------------------------------------------------------------------------
+/// Random value chosen once per process start, so (origin, run, id) stays unique across restarts.
+///
+uint64_t process_run
+()
+{
+    static const uint64_t run = []
+    {
+        std::random_device rd;
+        return (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+    }();
+
+    return run;
+}
+
+}
 
 ///-----------------------------------------------------------------------------
 ///
@@ -38,6 +62,8 @@ notification::notification
     {
         carriers = std::unique_ptr<carrier_map>(new carrier_map());
     }
+    
+    timestamper_unregister();   // start with the system clock
     
     thread = std::make_unique<std::thread>([this] { thread_entry(); });
 }
@@ -269,24 +295,11 @@ bool notification::forward
 {
     // create a notification pkg_content
 
-    package pkg(pkg_header(timestamp(), delivery::FORWARD, del, top, car));
+    package pkg(stamp_header(delivery::FORWARD, del, top, car));
 
     // push to the carrier
 
-    carrier_map::iterator ritr = carriers->find(car);
-
-    if ( ritr == carriers->end() )
-    {
-        return false;
-    }
-    else if ( !ritr->second->active_.load(std::memory_order_acquire))
-    {
-        return false;
-    }
-
-    ritr->second->forward(pkg);
-
-    return true;
+    return forward_package(pkg);
 }
 
 ///-----------------------------------------------------------------------------
@@ -300,13 +313,11 @@ bool notification::dispatch
 {
     // create a notification pkg_content
 
-    package pkg(pkg_header(timestamp(), delivery::DISPATCH, del, top, car));
+    package pkg(stamp_header(delivery::DISPATCH, del, top, car));
 
     // push to the notification queue
 
-    dispatch_queue.push(pkg);
-
-    return true;
+    return dispatch_package(pkg);
 }
 
 ///-----------------------------------------------------------------------------
@@ -401,7 +412,8 @@ void notification::log_close
 ///
 bool notification::carrier_register
 (
-    const std::string &car      ///< carrier name
+    const std::string &car,         ///< carrier name
+    const carrier_options &opt      ///< options such as shared
 )
 {
     std::lock_guard<std::recursive_mutex> block(*carrier_mtx);
@@ -411,7 +423,7 @@ bool notification::carrier_register
     if ( ritr == carriers->end() )   // unavailable so add it
     {
         bool res;
-        std::tie(std::ignore, res) = carriers->insert(carrier_pair(car, std::unique_ptr<carrier>(new carrier(car, log_file))));
+        std::tie(std::ignore, res) = carriers->insert(carrier_pair(car, std::unique_ptr<carrier>(new carrier(car, log_file, opt))));
 
         return res;
     }
@@ -468,4 +480,108 @@ void notification::thread_entry
             }
         }
     }
+}
+
+///-----------------------------------------------------------------------------
+///
+void notification::timestamper_register
+(
+    std::shared_ptr<timestamper> ts     ///< time source for every package from now on
+)
+{
+    if ( !ts )
+    {
+        timestamper_unregister();
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(clock_mutex_);
+
+    clocks_.push_back(ts);
+    clock_.store(ts.get(), std::memory_order_release);
+}
+
+///-----------------------------------------------------------------------------
+///
+void notification::timestamper_unregister
+()
+{
+    std::lock_guard<std::mutex> lock(clock_mutex_);
+
+    clocks_.push_back(std::make_shared<system_timestamper>());
+    clock_.store(clocks_.back().get(), std::memory_order_release);
+}
+
+///-----------------------------------------------------------------------------
+///
+uint64_t notification::next_timestamp
+()
+{
+    const uint64_t now = clock_.load(std::memory_order_acquire)->now_us();
+    uint64_t last = last_stamp_.load(std::memory_order_relaxed);
+    uint64_t next;
+
+    do
+    {
+        next = ( now > last ) ? now : last + 1;
+    }
+    while ( !last_stamp_.compare_exchange_weak(last, next, std::memory_order_relaxed) );
+
+    return next;
+}
+
+///-----------------------------------------------------------------------------
+///
+pkg_header notification::stamp_header
+(
+    delivery org,               ///< original delivery method
+    delivery dst,               ///< destination delivery method
+    const std::string &top,     ///< topic name
+    const std::string &car,     ///< carrier name
+    size_t p_size               ///< payload size
+)
+{
+    const uint64_t now = next_timestamp();
+
+    pkg_header hdr(timestamp_format(now), org, dst, top, car, p_size);
+    hdr.timestamp_us = now;
+    hdr.run          = process_run();
+    hdr.id           = next_package_id.fetch_add(1, std::memory_order_relaxed);
+
+    return hdr;
+}
+
+///-----------------------------------------------------------------------------
+///
+bool notification::forward_package
+(
+    const package &pkg          ///< package to deliver, header kept as is
+)
+{
+    carrier_map::iterator ritr = carriers->find(pkg.header().carrier);
+
+    if ( ritr == carriers->end() )
+    {
+        return false;
+    }
+    else if ( !ritr->second->active_.load(std::memory_order_acquire))
+    {
+        return false;
+    }
+
+    ritr->second->forward(pkg);
+
+    return true;
+}
+
+///-----------------------------------------------------------------------------
+///
+bool notification::dispatch_package
+(
+    const package &pkg          ///< package to queue, header kept as is
+)
+{
+    dispatch_queue.push(pkg);
+
+    return true;
 }

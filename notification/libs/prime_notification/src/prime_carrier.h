@@ -36,7 +36,20 @@ namespace prime
 {
 
 ///-----------------------------------------------------------------------------
+/// Options chosen when a carrier is registered.
+///
+struct carrier_options
+{
+    bool shared = false;    ///< send this carrier's packages to the network and accept them from it
+};
+
+///-----------------------------------------------------------------------------
 /// Provides/manages an isolated notification thread.
+///
+/// Delivery order: on one carrier, packages are delivered in the order they reach the carrier.
+/// forward() reaches it at once, in the calling thread; dispatch() reaches it later, when the
+/// notification thread hands it over. So a forward() can be delivered before packages from earlier
+/// dispatch() calls. History is kept in timestamp order regardless of delivery order.
 ///
 class carrier
 {
@@ -46,7 +59,7 @@ class carrier
     //-------------------------------------------------------------------------
     
     /// Constructor
-    carrier ( const std::string &car, std::ofstream &file );
+    carrier ( const std::string &car, std::ofstream &file, const carrier_options &opt = {} );
     /// Destructor
     ~carrier ();
     
@@ -80,6 +93,8 @@ class carrier
     void history_clear ( const std::string &top );
     /// @brief Current count of packages in the history for the given topic
     size_t history_count ( const std::string &top ) const;
+    /// @brief Options the carrier was registered with
+    const carrier_options& options () const;
 
     private:
     //-------------------------------------------------------------------------
@@ -90,6 +105,20 @@ class carrier
     /// @brief create a topic if it doesn't exist
     topic_map::iterator create_topic ( const std::string& name );
     
+    /// @brief Ordering key of the newest package seen on a topic
+    struct order_key
+    {
+        uint64_t    timestamp_us = 0;   ///< package timestamp
+        std::string origin;             ///< publishing node
+        uint64_t    run = 0;            ///< publishing process run
+        uint64_t    id = 0;             ///< package number
+    };
+
+    /// @brief Record the package in history (in timestamp order); true if it is older than the topic's newest
+    bool record ( const package &pkg );
+    /// @brief Deliver a package to the topic's receivers, marking it late if needed
+    void deliver ( topic &tp, const package &pkg, bool late );
+
     /// @brief Log the package in the current log file
     void log ( const package_pair& mp, const std::vector<std::pair<topic_callback, binding_id>>& obs );
     
@@ -97,6 +126,7 @@ class carrier
     void thread_entry ();
     
     std::string                 name;               ///< carrier name
+    carrier_options             options_;           ///< options the carrier was registered with
     std::unique_ptr<std::thread> thread;            ///< thread to handle the messages
     mutable std::mutex          mutex;              ///< mutex to protect topic map and binding
     std::condition_variable     queue_cond;         ///< condition variable when queue is waiting
@@ -111,7 +141,8 @@ class carrier
     mutable std::mutex          queue_mutex;        ///< mutex to protect the dispatch queue
     
     topic_map                   top_map;            ///< map of topics currently registered with the carrier
-    package_history             dgram_history;      ///< history of topic packages
+    package_history             dgram_history;      ///< history of topic packages, oldest first by timestamp
+    std::map<std::string, order_key> newest_;       ///< newest package seen per topic (kept when history is on or the carrier is shared)
     
     static std::mutex           log_mutex;          ///< mutex to protect logging across carriers
     mutable std::mutex          history_mutex;      ///< mutex to protect history recording (per-carrier)

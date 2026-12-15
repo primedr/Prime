@@ -72,3 +72,12 @@ inline void carrier::history_limit
             history.pop_front();
     }
 }
+
+///-----------------------------------------------------------------------------
+///
+inline const carrier_options& carrier::options
+()
+const
+{
+    return options_;
+}

@@ -23,6 +23,7 @@
 #include "prime_receiver.h"
 #include "prime_connection.h"
 #include "prime_any.h"
+#include "prime_services.h"
 
 #include <filesystem>
 #include <fstream>
@@ -32,6 +33,10 @@
 #include <chrono>
 #include <type_traits>
 #include <atomic>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <vector>
 
 namespace prime
 {
@@ -117,16 +122,30 @@ class notification
     /// @brief Closes the log file
     void log_close ();
 
-    /// @brief Register a carrier
-    bool carrier_register ( const std::string &car );
+    /// @brief Register a carrier, optionally with options such as shared
+    bool carrier_register ( const std::string &car, const carrier_options &opt = {} );
     /// @brief Unregister a carrier
     bool carrier_unregister ( const std::string &car );
+
+    /// @brief Use the given timestamper for every package from now on
+    void timestamper_register ( std::shared_ptr<timestamper> ts );
+    /// @brief Return to the system clock
+    void timestamper_unregister ();
     
     private:
     //-------------------------------------------------------------------------
 
     /// @brief Entry point for the notification thread
     void thread_entry ();
+
+    /// @brief Build a header stamped with the next timestamp, run and id
+    pkg_header stamp_header ( delivery org, delivery dst, const std::string &top, const std::string &car, size_t p_size=0 );
+    /// @brief Next timestamp: the timestamper's time, but never earlier than the previous one plus 1 µs
+    uint64_t next_timestamp ();
+    /// @brief Deliver a package, keeping its header, to its carrier now
+    bool forward_package ( const package &pkg );
+    /// @brief Queue a package, keeping its header, for delivery on its carrier's thread
+    bool dispatch_package ( const package &pkg );
     
     using carrier_map = std::map<std::string,std::unique_ptr<carrier>>;   ///< define a carrier map type
     using carrier_pair = std::pair<std::string,std::unique_ptr<carrier>>; ///< define a carrier pair type
@@ -138,7 +157,7 @@ class notification
     
     prime::queue<package>                   dispatch_queue;     ///< notification queue
     
-    bool                                    thread_shutdown;    ///< shutdown the notification queue thread
+    std::atomic<bool>                        thread_shutdown;    ///< shutdown the notification queue thread (read by the notification thread)
     std::unique_ptr<std::thread>            thread;             ///< thread to process notifications
     
     // Registry for per-receiver bindings (used by unbind_all)
@@ -147,6 +166,11 @@ class notification
     std::map<const void *, std::vector<std::tuple<std::string, std::string, binding_id>>> receiver_bindings_; ///< receiver pointer to list of (car, top, id)};
 
     std::atomic<bool> active_{true};                             ///< protects against SIOF (notification destroyed before receivers)
+
+    std::atomic<timestamper*>                   clock_{nullptr};    ///< timestamper in use (owned by clocks_)
+    std::vector<std::shared_ptr<timestamper>>   clocks_;            ///< every timestamper ever registered, kept alive so clock_ is always valid
+    std::mutex                                  clock_mutex_;       ///< protects clocks_
+    std::atomic<uint64_t>                       last_stamp_{0};     ///< most recent timestamp issued
     
     static std::shared_ptr<notification>    def_instance;       ///< Default instance of the notification system
 };

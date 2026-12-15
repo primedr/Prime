@@ -41,6 +41,9 @@ target_include_directories(prime_notification PUBLIC
     ${CMAKE_SOURCE_DIR}/core/libs/prime_core/src
 )
 
+# prime_notification uses prime_core's services, values and codecs
+target_link_libraries(prime_notification PUBLIC prime_core)
+
 # If you have any additional dependencies (e.g. pthread, filesystem), add them here
 # target_link_libraries(prime_notification PUBLIC Threads::Threads)
 
@@ -52,6 +55,7 @@ add_executable(prime_notification_unit_tests)
 
 target_sources(prime_notification_unit_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/unit_tests/prime_notification_test.cpp   # main Catch2 tests
+    ${CMAKE_CURRENT_SOURCE_DIR}/unit_tests/prime_notification_ext_test.cpp   # header, timestamper and ordering tests
 )
 
 target_link_libraries(prime_notification_unit_tests PRIVATE
