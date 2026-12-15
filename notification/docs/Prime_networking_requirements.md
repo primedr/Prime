@@ -140,7 +140,7 @@ The transport carries the sharing settings, with documented defaults: node id (r
 `prime_core` defines an abstract `authenticator` (code size, sign, verify). An application may attach one to its transport. Prime then signs every outgoing frame before `send` and verifies every incoming frame before accepting it; frames that fail are dropped and reported. With none attached, frames carry no code and Prime accepts whatever the transport delivers.
 
 **T4. Ready-made HMAC authenticator.** *(Should)*
-`hmac_authenticator`, built from a token string, signs frames with HMAC-SHA256 truncated to 16 bytes, using a key derived once from the token with PBKDF2. SHA-256, HMAC and PBKDF2 are implemented without dependencies. The token is never sent and never written to logs, history or events.
+`hmac_authenticator`, built from a token string, signs frames with HMAC-SHA256 truncated to 16 bytes, using a key derived once from the token with PBKDF2 (200,000 iterations, fixed: about 0.1 s once, on a phone). SHA-256, HMAC and PBKDF2 are implemented without dependencies. The token is never sent and never written to logs, history or events.
 
 **T5. Registration and lifetime.** *(Must)*
 `transport_register` starts sharing and `transport_unregister` stops it (announcing that the store is leaving). Version 1 takes one transport at a time. After unregistering, or if the store is destroyed, calls from the transport are ignored and no callback reaches the application.
@@ -183,7 +183,9 @@ Every sharing queue is bounded by the transport's settings.
 An internal shared carrier used only by Prime for discovery, synchronisation requests and replies, heartbeats and leaving. Its frames go through the same transport and authenticator as any other.
 
 **D2. Discovery.** *(Must)*
-When the transport opens, the store announces itself with its node id and start time; every store that hears it replies. Discovery ends after the configured window. If nobody replies, the store is first.
+When the transport opens, the store announces itself with its node id and start time; every store that hears it replies. The initial discovery phase ends after the configured window (default 2 seconds); if nobody has replied by then, the store treats itself as first.
+
+After that, discovery continues in real time for as long as sharing runs. A store keeps answering announcements, and adds any peer it hears from later, through a late reply, a heartbeat or a new store announcing itself. When a peer is found later, every shared carrier that found no one to synchronise with tries again with that peer, so a slow network delays catching up but never loses it.
 
 **D3. Source of truth.** *(Must)*
 For each shared carrier, the oldest store that shares it (earliest start time, then node id).
@@ -269,6 +271,7 @@ Examples in the style of the existing ones (basic sharing, a late joiner, reconn
 10. The application sets up networking; settings and the optional authenticator belong to the transport.
 11. Prime ships `hmac_authenticator` as its ready-made authenticator.
 12. New calls return `bool`; details go out as events.
+13. Discovery continues in real time after the initial window (default 2 seconds); a peer found later triggers synchronisation for carriers that had no one to synchronise with.
 
 ---
 

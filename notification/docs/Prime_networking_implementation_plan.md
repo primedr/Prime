@@ -114,7 +114,7 @@ Until phase 4, every shared carrier counts as synchronised once the transport op
 | Task | Change | Design | Req |
 | --- | --- | --- | --- |
 | 4.1 | `prime.link` carrier, topics and payloads. | §7 | D1 |
-| 4.2 | Discovery and the discovery window. | §7 | D2 |
+| 4.2 | Initial discovery window, then continuous discovery; a peer found later re-triggers synchronisation for carriers that found no one. | §7 | D2 |
 | 4.3 | Peer table, `peer_list()`, heartbeats, timeouts, `leave`, events. | §7 | D5, D6 |
 | 4.4 | Per-carrier synchronisation: oldest first, `sync_not_shared`, timeouts, fallback; publishes queued until synchronised. | §7 | D3, D4 |
 | 4.5 | Serving synchronisation requests. | §7 | D4 |
@@ -122,6 +122,8 @@ Until phase 4, every shared carrier counts as synchronised once the transport op
 
 **Tests** (new `notification/unit_tests/prime_network_startup_test.cpp`):
 - First store: no replies; ready after the window.
+- A peer whose reply arrives after the window is still added, and carriers that found no one then synchronise from it.
+- A store that starts later is discovered by stores already running, at any time.
 - A joining store gets every topic's current value from the oldest peer.
 - The oldest peer doesn't share the carrier, or drops mid-sync: the joiner uses the next oldest.
 - Publishes during synchronisation are delivered locally at once and sent only afterwards; packages received meanwhile merge by timestamp.
@@ -248,7 +250,7 @@ Single `.cpp` files like the existing examples, printing each step.
 | Flaky network tests | Deterministic loopback and test timestamper; no real sleeps. |
 | Shutdown races between transport and store | Sink pattern (design §3.3) with a test for each destruction order. |
 
-## 3. Defaults to confirm
+## 3. Agreed defaults
 
-1. `hmac_authenticator` key derivation: 200,000 PBKDF2 iterations (about 0.1 s once, on a phone).
-2. Discovery window 0.5 s, heartbeat 1 s, peer timeout 5 s.
+1. `hmac_authenticator` key derivation: 200,000 PBKDF2 iterations, fixed (about 0.1 s once, on a phone).
+2. Initial discovery window 2 s, then continuous discovery; heartbeat 1 s; peer timeout 5 s. All are transport settings.

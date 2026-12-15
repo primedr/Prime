@@ -114,7 +114,7 @@ struct transport_settings
     frame_encoding encoding            = frame_encoding::cbor;
     size_t         queue_size          = 10'000;   // inbound, outbound and offline, each
     decode_limits  limits;                         // depth, string length, items, total size
-    uint64_t       discovery_window_us = 500'000;
+    uint64_t       discovery_window_us = 2'000'000;  // initial phase only; discovery continues afterwards
     uint64_t       heartbeat_us        = 1'000'000;
     uint64_t       peer_timeout_us     = 5'000'000;
     uint64_t       sync_timeout_us     = 5'000'000;
@@ -279,7 +279,7 @@ The envelope is a `prime::value` map: `o` origin, `r` run, `i` id, `t` timestamp
 | `sync_not_shared` | a peer without that carrier | `{carrier}`, to the requester |
 | `sync_complete` | the peer, after its replies | `{carrier, count}`, to the requester |
 
-**Discovery:** on `opened()`, send `discover` and collect peers for `discovery_window_us`, then start every shared carrier's synchronisation. Peers not heard from within `peer_timeout_us` are dropped; `leave` removes one at once.
+**Discovery:** on `opened()`, send `discover` and collect peers for `discovery_window_us`, then start every shared carrier's synchronisation. Discovery then continues in real time: the store keeps answering `discover`, and adds any peer it hears from later (a late reply, a heartbeat, or a new store's `discover`), with a `peer_joined` event. When a peer is added after the initial window, every shared carrier that synchronised with no one starts synchronisation again with that peer. Peers not heard from within `peer_timeout_us` are dropped; `leave` removes one at once.
 
 **Synchronisation, per carrier:**
 
