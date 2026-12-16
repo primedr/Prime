@@ -90,6 +90,8 @@ cmake --preset release
 cmake --build --preset release
 ```
 
+Two more presets build with sanitizers (GCC or Clang; not MSVC): `asan` (AddressSanitizer and UndefinedBehaviorSanitizer) and `tsan` (ThreadSanitizer; use Clang or GCC 12 and later). Run them the same way, for example `cmake --preset asan`, `cmake --build --preset asan`, `ctest --preset asan`.
+
 Each preset writes its build tree to `build/<preset-name>` so they can coexist. IDEs such as VS Code, CLion, and Xcode pick up the presets automatically.
 
 ### Manual configuration

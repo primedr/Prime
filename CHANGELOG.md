@@ -16,6 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Package headers carry `timestamp_us`, `origin`, `run`, `id`, `flags` (`pkg_flag::LATE`, `pkg_flag::SYNC_REPLY`) and the payload's `type`.
 - `prime::value` with deterministic CBOR (RFC 8949) and lossless JSON encodings, `decode_limits`, and `codec_registry` for payload types.
 - `prime::authenticator`, `prime::hmac_authenticator` (PBKDF2-HMAC-SHA256 key, HMAC-SHA256 frame codes) and `prime::crypto` (SHA-256, HMAC-SHA256, PBKDF2, constant-time comparison, secure wipe).
+- CMake presets `asan` (AddressSanitizer and UndefinedBehaviorSanitizer) and `tsan` (ThreadSanitizer).
 - Examples `prime_notification_network_basic`, `_startup`, `_reconnect`, `_auth` and `_performance`; every example is run by CTest.
 - User guides: networking, `prime::value`.
 
@@ -32,6 +33,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Template `forward` returned `true` for a carrier that doesn't exist.
 - A data race on the notification thread's shutdown flag.
 - `threadpool::wait()` could return before the last job's `on_complete` had run.
+- Data races in `threadpool`: the constructor filled the worker list without the pool lock, and workers read the shutdown flag outside it.
+- `notification::unbind_all` could deadlock against a concurrent `bind`.
+- A `connection` (and so a tracked receiver) destroyed after its notification instance read freed memory; it now checks a lifeline shared with the instance, and the two can be destroyed in either order, on any threads.
+- The `robust` examples shared one random-number generator across threads.
 - JSON refused subnormal reals (such as `1e-310`) with libc++.
 
 ### Known issues

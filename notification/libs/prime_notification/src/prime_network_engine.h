@@ -59,6 +59,11 @@ namespace detail
 /// added whenever they are heard from, dropped when silent, removed when they
 /// leave.
 ///
+/// Timers (discovery window, heartbeats, peer and synchronisation timeouts,
+/// duplicate pruning) run on the steady clock, so a timestamper whose time jumps
+/// can't stall or hurry them. The timestamper gives package timestamps, this
+/// store's start time and the times reported by peers().
+///
 class network_engine
 {
     // @brief Not allowed to copy this object.
@@ -124,6 +129,8 @@ class network_engine
 
     /// @brief Engine thread
     void thread_entry ();
+    /// @brief Mark a known peer as heard from now
+    void heard_from ( const std::string &node, uint64_t now );
     /// @brief Track carriers registered or unregistered as shared
     void refresh_carriers ();
     /// @brief Run the start-up protocol's timers: discovery, synchronisation, heartbeats, peer timeouts
@@ -174,8 +181,15 @@ class network_engine
     uint64_t                                 link_run_;     ///< run number for prime.link messages
     uint64_t                                 link_id_ = 0;  ///< last prime.link message number
 
+    /// @brief A known peer: what peers() reports, and when it was last heard on the steady clock
+    struct peer_entry
+    {
+        peer_info   info;               ///< reported by peers() (times from the timestamper)
+        uint64_t    heard = 0;          ///< last heard, steady clock µs (for the timeout)
+    };
+
     mutable std::mutex                       peers_mutex_;  ///< protects peers_
-    std::map<std::string, peer_info>         peers_;        ///< other stores, by node id
+    std::map<std::string, peer_entry>        peers_;        ///< other stores, by node id
 
     std::thread                              thread_;       ///< engine thread
     std::mutex                               mutex_;        ///< protects the members below

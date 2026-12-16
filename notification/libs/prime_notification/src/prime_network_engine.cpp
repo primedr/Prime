@@ -53,6 +53,16 @@ std::string random_node_id
 }
 
 ///-----------------------------------------------------------------------------
+/// Microseconds on the steady clock: for timers only, never sent or reported.
+///
+uint64_t steady_us
+()
+{
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+///-----------------------------------------------------------------------------
 /// A random 64-bit number.
 ///
 uint64_t random_u64
@@ -149,7 +159,7 @@ const
     list.reserve(peers_.size());
 
     for ( const auto &entry : peers_ )
-        list.push_back(entry.second);
+        list.push_back(entry.second.info);
 
     return list;
 }
@@ -339,7 +349,7 @@ void network_engine::thread_entry
         for ( auto &pkg : outbound )
             route(std::move(pkg));                  // keeps order with anything already waiting
 
-        const uint64_t now = target_.now_us();
+        const uint64_t now = steady_us();
 
         tick(is_open, now);
 
@@ -387,7 +397,7 @@ void network_engine::handle_frame
     }
 
     const pkg_header &hdr = pkg.header();
-    const uint64_t now = target_.now_us();
+    const uint64_t now = steady_us();
 
     // A node never accepts its own packages back
     if ( hdr.origin == node_id_ )
@@ -397,12 +407,7 @@ void network_engine::handle_frame
     // duplicates, so seeing another node's reply never hides this node's own)
     if ( !to.empty() && to != node_id_ )
     {
-        std::lock_guard<std::mutex> lock(peers_mutex_);
-
-        auto pitr = peers_.find(hdr.origin);
-        if ( pitr != peers_.end() )
-            pitr->second.last_heard_us = now;   // still a sign the sender is alive
-
+        heard_from(hdr.origin, now);    // still a sign the sender is alive
         return;
     }
 
@@ -510,7 +515,7 @@ void network_engine::queue_offline
 bool network_engine::seen_before
 (
     const pkg_header &hdr,          ///< header of a received package
-    uint64_t now                    ///< current time
+    uint64_t now                    ///< current time, steady clock µs
 )
 {
     return !seen_.emplace(package_key{hdr.origin, hdr.run, hdr.id}, now).second;
@@ -520,7 +525,7 @@ bool network_engine::seen_before
 ///
 void network_engine::prune_seen
 (
-    uint64_t now                    ///< current time
+    uint64_t now                    ///< current time, steady clock µs
 )
 {
     for ( auto itr = seen_.begin(); itr != seen_.end(); )
@@ -556,7 +561,7 @@ void network_engine::note_timestamp
 void network_engine::refresh_carriers
 ()
 {
-    const uint64_t now = target_.now_us();
+    const uint64_t now = steady_us();
 
     if ( now >= last_refresh_ && now - last_refresh_ < static_cast<uint64_t>(WAKE_INTERVAL.count()) * 1000 )
         return;
@@ -606,7 +611,7 @@ void network_engine::route
 void network_engine::tick
 (
     bool is_open,                   ///< transport reports its network up
-    uint64_t now                    ///< current time
+    uint64_t now                    ///< current time, steady clock µs
 )
 {
     // The network went down: carriers synchronise again when it comes back
@@ -659,7 +664,7 @@ void network_engine::tick
 
         for ( const auto &entry : peers_ )
         {
-            if ( now > entry.second.last_heard_us && now - entry.second.last_heard_us > settings_.peer_timeout_us )
+            if ( now > entry.second.heard && now - entry.second.heard > settings_.peer_timeout_us )
                 silent.push_back(entry.first);
         }
     }
@@ -687,7 +692,7 @@ void network_engine::tick
 void network_engine::handle_link
 (
     const package &pkg,             ///< prime.link message
-    uint64_t now                    ///< current time
+    uint64_t now                    ///< current time, steady clock µs
 )
 {
     const pkg_header &hdr = pkg.header();
@@ -715,11 +720,7 @@ void network_engine::handle_link
     }
     else
     {
-        std::lock_guard<std::mutex> lock(peers_mutex_);
-
-        auto pitr = peers_.find(node);
-        if ( pitr != peers_.end() )
-            pitr->second.last_heard_us = now;
+        heard_from(node, now);
     }
 
     const std::string &topic = hdr.topic;
@@ -771,10 +772,11 @@ void network_engine::note_peer
 (
     const std::string &node,        ///< peer node id
     uint64_t start,                 ///< when the peer started sharing
-    uint64_t now                    ///< current time
+    uint64_t now                    ///< current time, steady clock µs
 )
 {
     bool added = false;
+    const uint64_t wall = target_.now_us();
     {
         std::lock_guard<std::mutex> lock(peers_mutex_);
 
@@ -782,18 +784,19 @@ void network_engine::note_peer
 
         if ( pitr == peers_.end() )
         {
-            peers_.emplace(node, peer_info{node, start, now});
+            peers_.emplace(node, peer_entry{ peer_info{node, start, wall}, now });
             added = true;
         }
         else
         {
-            if ( start != 0 && pitr->second.start_us != start )
+            if ( start != 0 && pitr->second.info.start_us != start )
             {
-                pitr->second.start_us = start;      // the peer restarted with the same node id
+                pitr->second.info.start_us = start;     // the peer restarted with the same node id
                 added = true;
             }
 
-            pitr->second.last_heard_us = now;
+            pitr->second.info.last_heard_us = wall;
+            pitr->second.heard              = now;
         }
     }
 
@@ -819,7 +822,7 @@ void network_engine::remove_peer
 (
     const std::string &node,        ///< peer node id
     const char *event,              ///< peer_left or peer_dropped
-    uint64_t now                    ///< current time
+    uint64_t now                    ///< current time, steady clock µs
 )
 {
     uint64_t start = 0;
@@ -831,7 +834,7 @@ void network_engine::remove_peer
         if ( pitr == peers_.end() )
             return;
 
-        start = pitr->second.start_us;
+        start = pitr->second.info.start_us;
         peers_.erase(pitr);
     }
 
@@ -851,7 +854,7 @@ void network_engine::begin_sync
 (
     const std::string &car,         ///< carrier name
     sync_state &st,                 ///< its synchronisation state
-    uint64_t now                    ///< current time
+    uint64_t now                    ///< current time, steady clock µs
 )
 {
     std::vector<peer_info> known = peers();
@@ -883,7 +886,7 @@ void network_engine::ask_next
 (
     const std::string &car,         ///< carrier name
     sync_state &st,                 ///< its synchronisation state
-    uint64_t now                    ///< current time
+    uint64_t now                    ///< current time, steady clock µs
 )
 {
     while ( st.next < st.sources.size() )
@@ -1005,4 +1008,24 @@ void network_engine::send_link
     hdr.id           = ++link_id_;
 
     send_package(package(hdr, std::move(payload)), to);
+}
+
+///-----------------------------------------------------------------------------
+///
+void network_engine::heard_from
+(
+    const std::string &node,        ///< peer node id
+    uint64_t now                    ///< steady clock µs
+)
+{
+    const uint64_t wall = target_.now_us();
+
+    std::lock_guard<std::mutex> lock(peers_mutex_);
+
+    auto pitr = peers_.find(node);
+    if ( pitr == peers_.end() )
+        return;
+
+    pitr->second.info.last_heard_us = wall;
+    pitr->second.heard              = now;
 }

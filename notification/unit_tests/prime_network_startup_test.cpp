@@ -108,6 +108,22 @@ TEST_CASE("Discovery", "[network][startup][discovery]") {
         REQUIRE(wait_until([&]{ return b.peer_ids() == std::vector<std::string>{"node-a"}; }));
     }
 
+    SECTION("a timestamper that jumps back doesn't stall start-up: timers use the steady clock") {
+        class behind : public timestamper {
+        public:
+            uint64_t now_us() noexcept override { return system_timestamper().now_us() - 10'000'000; }
+        };
+
+        auto hub = loopback_hub::create();
+        store a(hub, "node-a");
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));     // the discovery window has started
+        a.n.timestamper_register(std::make_shared<behind>());           // the store's clock jumps 10 s back
+
+        const auto started = std::chrono::steady_clock::now();
+        REQUIRE(wait_until([&]{ return a.synced(); }, std::chrono::seconds(3)));
+        REQUIRE(std::chrono::steady_clock::now() - started < std::chrono::seconds(2));
+    }
+
     SECTION("a reply after the window still adds the peer, and carriers that found no one synchronise from it") {
         auto hub = loopback_hub::create();
         store a(hub, "node-a");

@@ -19,10 +19,33 @@
 
 #include "prime_carrier.h"
 
+#include <memory>
+#include <shared_mutex>
+
 
 namespace prime
 {
     class notification; // Forward declaration of prime::notification to avoid circular include
+
+namespace detail
+{
+
+///-----------------------------------------------------------------------------
+/// @brief   Tells a connection whether its notification instance still exists.
+///
+/// Owned jointly by a notification instance and every connection made from it,
+/// so a connection can check it after the instance is gone. Connections hold
+/// the mutex shared while they unbind; the instance takes it exclusively to set
+/// alive to false when it is destroyed, which waits for unbinds in progress.
+///
+struct lifeline
+{
+    std::shared_mutex   mutex;          ///< shared while unbinding, exclusive while the instance dies
+    bool                alive = true;   ///< false once the instance is being destroyed
+};
+
+}
+
 }
 
 namespace prime
@@ -56,7 +79,8 @@ class connection
     public:
     //-------------------------------------------------------------------------
     
-    notification *n_;       ///< notification instance (forward-declared)
+    notification *n_;       ///< notification instance (forward-declared); only used while life_ says it is alive
+    std::shared_ptr<detail::lifeline> life_;   ///< whether n_ still exists
     std::string car_;       ///< carrier name
     std::string top_;       ///< topic name
     binding_id id_;        ///< callback ID

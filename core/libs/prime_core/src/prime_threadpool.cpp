@@ -44,6 +44,10 @@ threadpool::threadpool
     next_job_id = 1;
     // aging_ and scaling_ are default-constructed — both disabled
 
+    // Workers read the list under pool_mutex as soon as they start, so it is
+    // built under the same lock (resize and auto-scaling do the same)
+    std::unique_lock<std::mutex> lk(pool_mutex);
+
     for (size_t i = 0; i < threads; ++i)
         workers.emplace_back(&threadpool::thread_entry, this);
 }
@@ -637,6 +641,8 @@ void threadpool::thread_entry
         // consider_scale_down runs with the lock held once
         guard.armed = false;
 
+        bool stopping = false;
+
         {
             std::unique_lock<std::mutex> lock(pool_mutex);
             jobs_running.erase(my_id);
@@ -645,9 +651,10 @@ void threadpool::thread_entry
             consider_scale_down();
             idle_condition.notify_all();
             pool_condition.notify_all();
+            stopping = shutdown;    // read under the lock stop() writes it under
         }
 
-        if (shutdown)
+        if (stopping)
             return;
     }
 }

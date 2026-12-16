@@ -417,7 +417,7 @@ pn.timestamper_register(std::make_shared<server_clock>());
 pn.timestamper_unregister();              // back to the system clock
 ```
 
-Prime never lets timestamps go backwards in one store, even if the clock does. On shared carriers it also applies a **hybrid logical clock**: a package is never stamped earlier than the newest one already seen on its carrier. So a reply always sorts after the package it answers, even when the replying store's clock is behind.
+Prime never lets timestamps go backwards in one store, even if the clock does. Prime's own timers (the discovery window, heartbeats, timeouts) run on a steady clock, so a timestamper whose time jumps doesn't stall or hurry them. On shared carriers it also applies a **hybrid logical clock**: a package is never stamped earlier than the newest one already seen on its carrier. So a reply always sorts after the package it answers, even when the replying store's clock is behind.
 
 ---
 

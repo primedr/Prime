@@ -101,11 +101,13 @@ public:
     int          last_int    = 0;
     float        last_float  = 0.f;
     std::vector<double> last_vector;
-    int string_calls = 0;
-    int int_calls    = 0;
-    int float_calls  = 0;
-    int vector_calls = 0;
-    int empty_calls  = 0;
+    // Counters are atomic: written on carrier threads, read by the test thread, and
+    // they publish the last_* fields written before them
+    std::atomic<int> string_calls{0};
+    std::atomic<int> int_calls{0};
+    std::atomic<int> float_calls{0};
+    std::atomic<int> vector_calls{0};
+    std::atomic<int> empty_calls{0};
 };
 
 class TestReceiver : public receiver {
@@ -134,19 +136,19 @@ public:
     }
 
     void onAny(const package& pkg) {
-        any_calls++;
         last_header = pkg.header();
+        any_calls++;                    // after the header, so a reader that sees the count sees the header
     }
 
     std::string  last_string;
     int          last_int  = 0;
     std::vector<double> last_vector;
     pkg_header   last_header;
-    int string_calls = 0;
-    int int_calls    = 0;
-    int vector_calls = 0;
-    int empty_calls  = 0;
-    int any_calls    = 0;
+    std::atomic<int> string_calls{0};
+    std::atomic<int> int_calls{0};
+    std::atomic<int> vector_calls{0};
+    std::atomic<int> empty_calls{0};
+    std::atomic<int> any_calls{0};
 };
 
 // Static function used for make_handle(fn) tests
@@ -590,9 +592,11 @@ TEST_CASE("Dispatch (asynchronous delivery)", "[dispatch]") {
             std::lock_guard<std::mutex> lk(mtx);
             return received.size() == 5;
         }));
-        std::lock_guard<std::mutex> lk(mtx);
-        REQUIRE(received == std::vector<int>{1, 2, 3, 4, 5});
-        n.carrier_unregister("order_test");
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            REQUIRE(received == std::vector<int>{1, 2, 3, 4, 5});
+        }
+        n.carrier_unregister("order_test");     // not while holding mtx: the receiver takes it
     }
 
     SECTION("dispatch returns true even for unknown carrier (fire-and-forget semantics)") {
@@ -1410,6 +1414,53 @@ TEST_CASE("Regression fixes", "[regression]") {
         REQUIRE(all);
         REQUIRE(received == COUNT);
         n.carrier_unregister("steady");
+    }
+
+    SECTION("a tracked receiver destroyed after its notification instance is safe (E12)") {
+        // Checked under AddressSanitizer: the receiver's bindings must not touch the freed instance
+        auto n = std::make_unique<notification>();
+        n->carrier_register("life");
+        auto rcv = std::make_unique<TestReceiver>();
+        n->bind("life", "t", make_handle(&TestReceiver::onInt, *rcv));
+        n->forward("life", "t", 1);
+        REQUIRE(rcv->int_calls == 1);
+
+        n.reset();          // the instance goes first
+        rcv.reset();        // then the receiver, which disconnects its bindings
+        SUCCEED();
+    }
+
+    SECTION("a connection outliving its notification instance reports disconnected (E12)") {
+        auto n = std::make_unique<notification>();
+        n->carrier_register("life");
+        connection c(n.get(), "life", "t", n->bind("life", "t", make_handle([](const package&) {})));
+        REQUIRE(c.connected());
+
+        n.reset();
+        REQUIRE_FALSE(c.connected());
+        c.disconnect();     // no effect, no access to the freed instance
+
+        connection none;    // default-constructed: no instance at all
+        REQUIRE_FALSE(none.connected());
+        none.disconnect();
+    }
+
+    SECTION("instances and their receivers destroyed at the same time on different threads (E12)") {
+        // Checked under ThreadSanitizer and AddressSanitizer
+        for (int round = 0; round < 50; ++round) {
+            auto n = std::make_unique<notification>();
+            n->carrier_register("life");
+            std::vector<std::unique_ptr<TestReceiver>> receivers;
+            for (int i = 0; i < 20; ++i) {
+                receivers.push_back(std::make_unique<TestReceiver>());
+                n->bind("life", "t", make_handle(&TestReceiver::onInt, *receivers.back()));
+            }
+
+            std::thread other([&]{ receivers.clear(); });
+            n.reset();
+            other.join();
+        }
+        SUCCEED();
     }
 
     SECTION("a throwing receiver does not stop later receivers (forward)") {

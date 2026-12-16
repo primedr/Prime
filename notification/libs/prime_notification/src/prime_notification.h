@@ -33,6 +33,7 @@
 #include <map>
 #include <optional>
 #include <sstream>
+#include <tuple>
 #include <chrono>
 #include <type_traits>
 #include <atomic>
@@ -52,6 +53,8 @@ namespace prime
 ///
 class notification : private delivery_target
 {
+    friend class connection;    // reads lifeline_
+
     // @brief Not allowed to copy this object.
     notification ( const notification& ) = delete;
     // @brief Not allowed to copy this object.
@@ -189,6 +192,7 @@ class notification : private delivery_target
     std::map<const void *, std::vector<std::tuple<std::string, std::string, binding_id>>> receiver_bindings_; ///< receiver pointer to list of (car, top, id)};
 
     std::atomic<bool> active_{true};                             ///< protects against SIOF (notification destroyed before receivers)
+    std::shared_ptr<detail::lifeline> lifeline_ = std::make_shared<detail::lifeline>();   ///< shared with connections: whether this instance still exists
 
     std::atomic<timestamper*>                   clock_{nullptr};    ///< timestamper in use (owned by clocks_)
     std::vector<std::shared_ptr<timestamper>>   clocks_;            ///< every timestamper ever registered, kept alive so clock_ is always valid

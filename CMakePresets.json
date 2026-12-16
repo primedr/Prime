@@ -40,6 +40,28 @@
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release"
       }
+    },
+    {
+      "name": "asan",
+      "displayName": "Address + UB sanitizers",
+      "description": "Debug build with AddressSanitizer and UndefinedBehaviorSanitizer (GCC and Clang; not MSVC)",
+      "binaryDir": "${sourceDir}/build/asan",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined",
+        "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=address,undefined"
+      }
+    },
+    {
+      "name": "tsan",
+      "displayName": "Thread sanitizer",
+      "description": "Optimised build with debug info and ThreadSanitizer (Clang, or GCC 12 and later; not MSVC)",
+      "binaryDir": "${sourceDir}/build/tsan",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_CXX_FLAGS": "-fsanitize=thread",
+        "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=thread"
+      }
     }
   ],
 
@@ -47,7 +69,9 @@
     { "name": "debug",         "configurePreset": "debug" },
     { "name": "release",       "configurePreset": "release" },
     { "name": "ninja-debug",   "configurePreset": "ninja-debug" },
-    { "name": "ninja-release", "configurePreset": "ninja-release" }
+    { "name": "ninja-release", "configurePreset": "ninja-release" },
+    { "name": "asan",          "configurePreset": "asan" },
+    { "name": "tsan",          "configurePreset": "tsan" }
   ],
 
   "testPresets": [
@@ -70,6 +94,18 @@
       "name": "ninja-release",
       "configurePreset": "ninja-release",
       "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "asan",
+      "configurePreset": "asan",
+      "output": { "outputOnFailure": true },
+      "environment": { "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1" }
+    },
+    {
+      "name": "tsan",
+      "configurePreset": "tsan",
+      "output": { "outputOnFailure": true },
+      "environment": { "TSAN_OPTIONS": "second_deadlock_stack=1" }
     }
   ]
 }

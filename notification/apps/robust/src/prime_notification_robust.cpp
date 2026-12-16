@@ -51,7 +51,7 @@ const size_t NOTIFICATION_ROUNDS = 10000;  // 20=fast, 80=balanced, 300=stress
 // CONTROL RECURSION DEPTH HERE (for recurse_chain)
 const int MAX_RECURSION_DEPTH = 100;  // Change this to adjust max recursion depth (e.g., 5 for deeper)
 
-std::mt19937 rng(std::random_device{}());
+thread_local std::mt19937 rng(std::random_device{}());   // one per thread: receivers call it from carrier threads
 
 std::string random_carrier() {
     return carriers[rng() % carriers.size()];

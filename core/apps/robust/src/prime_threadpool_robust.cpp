@@ -60,7 +60,7 @@ std::chrono::steady_clock::time_point test_start;
 // Per-priority completion counters — used to verify ordering holds under stress.
 std::atomic<long long> pri_counts[5] = {};
 
-std::mt19937 rng { std::random_device{}() };
+thread_local std::mt19937 rng { std::random_device{}() };   // one per thread: jobs call it from the pool's workers
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers

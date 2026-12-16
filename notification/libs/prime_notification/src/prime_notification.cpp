@@ -79,6 +79,12 @@ notification::~notification
 {
     active_.store(false, std::memory_order_release);   // must be first
 
+    // Tell connections this instance is going; waits for any unbind already in progress
+    {
+        std::unique_lock<std::shared_mutex> lock(lifeline_->mutex);
+        lifeline_->alive = false;
+    }
+
     // Detach a registered transport (stopping any sharing) before carriers go away
     {
         std::shared_ptr<transport> current = current_transport();
@@ -278,20 +284,27 @@ void notification::unbind_all
 )
 {
     if (!owner) return;
-    
-    std::lock_guard<std::mutex> lock(receiver_mutex_);
-    
-    auto it = receiver_bindings_.find(owner);
-    if (it == receiver_bindings_.end()) return;
-    
-    for (auto& entry : it->second)
+
+    // Take the owner's bindings out under receiver_mutex_, then unbind without it:
+    // bind() takes the carrier lock before receiver_mutex_, so holding
+    // receiver_mutex_ while unbind() takes the carrier lock could deadlock
+    std::vector<std::tuple<std::string, std::string, binding_id>> bindings;
+    {
+        std::lock_guard<std::mutex> lock(receiver_mutex_);
+
+        auto it = receiver_bindings_.find(owner);
+        if (it == receiver_bindings_.end()) return;
+
+        bindings = std::move(it->second);
+        receiver_bindings_.erase(it);
+    }
+
+    for (auto& entry : bindings)
     {
         auto [c, t, id] = entry;
         binding_id temp = id;
         unbind(c, t, temp);
     }
-    
-    receiver_bindings_.erase(it);
 }
 
 ///-----------------------------------------------------------------------------

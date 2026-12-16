@@ -30,7 +30,7 @@ connection::connection
     const std::string &top, ///< topic name
     binding_id id          ///< callback ID
 )
-: n_(n), car_(car), top_(top), id_(id)
+: n_(n), life_(n ? n->lifeline_ : nullptr), car_(car), top_(top), id_(id)
 {
 }
 
@@ -41,7 +41,7 @@ connection::connection
     connection &&other      ///< connection to move
 )
 noexcept
-: n_(other.n_), car_(std::move(other.car_)), top_(std::move(other.top_)), id_(other.id_), disconnected_(other.disconnected_)
+: n_(other.n_), life_(std::move(other.life_)), car_(std::move(other.car_)), top_(std::move(other.top_)), id_(other.id_), disconnected_(other.disconnected_)
 {
     other.n_ = nullptr;
     other.id_ = invalid_callback_id;
@@ -56,29 +56,33 @@ connection::~connection
 }
 
 ///-----------------------------------------------------------------------------
+/// Safe whatever the order of destruction: the lifeline is checked, never the
+/// notification instance, and the instance can't finish dying while an unbind
+/// holds the lifeline.
 ///
 void connection::disconnect
 ()
 {
-    if (n_ && !disconnected_)
-    {
-        // Safe even if the notification was already destroyed (SIOF)
- 
-        if (n_->is_active() )
-        {
-            try
-            {
-                n_->unbind(car_, top_, id_);
-            }
-            catch (...)
-            {
-                // Best-effort during shutdown - ignore any failure
-                // (carrier may already be destroyed)
-            }
-        }
+    if (!n_ || disconnected_)
+        return;
 
-        // else: program is exiting, notification already gone → just mark as disconnected
-        disconnected_ = true;
+    disconnected_ = true;
+
+    if (!life_)
+        return;
+
+    std::shared_lock<std::shared_mutex> lock(life_->mutex);
+
+    if (!life_->alive)
+        return;     // the instance is gone or going: its bindings go with it
+
+    try
+    {
+        n_->unbind(car_, top_, id_);
+    }
+    catch (...)
+    {
+        // Best-effort during shutdown - ignore any failure
     }
 }
 
@@ -88,7 +92,12 @@ bool connection::connected
 ()
 const
 {
-    return n_->bind_valid(car_, top_, id_);
+    if (!n_ || !life_ || disconnected_)
+        return false;
+
+    std::shared_lock<std::shared_mutex> lock(life_->mutex);
+
+    return life_->alive && n_->bind_valid(car_, top_, id_);
 }
 
 ///-----------------------------------------------------------------------------
@@ -102,6 +111,7 @@ noexcept
     if (this != &other)
     {
         n_ = other.n_;
+        life_ = std::move(other.life_);
         car_ = std::move(other.car_);
         top_ = std::move(other.top_);
         id_ = other.id_;
