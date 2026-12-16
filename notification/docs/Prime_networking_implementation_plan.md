@@ -1,6 +1,6 @@
 # Prime networking: implementation plan
 
-Draft for review · Revision 5 · Dec 15, 2026
+Draft for review · Revision 6 · Dec 16, 2026
 
 This plan orders the work for `Prime_networking_design.md` (revision 3) on the `feature/networking` branch. Design sections are given as §n, requirement ids in brackets.
 
@@ -170,6 +170,13 @@ Single `.cpp` files like the existing examples, printing each step.
 - performance: a short run reaches a lower bound well under the B3 target, so the test stays reliable on slow CI machines; the full target is checked in phase 7.
 
 Each new example is also registered with CTest. The phase ends with every unit test and every example, old and new, passing.
+
+**Status (Dec 16):** implemented, not yet committed.
+- Five examples in `notification/apps/network_*`, built and registered with CTest only when `PRIME_NETWORKING` is on. Each prints its steps, ends with `>>> TEST PASSED` or `>>> TEST FAILED`, and returns 1 on failure (the performance example fails only if packages are lost; the B3 targets are reported).
+- Each example's store class unbinds first in its own destructor (E8), and uses a 300 ms discovery window instead of the 2 s default.
+- `notification/unit_tests/prime_network_examples_test.cpp`: the five scenarios, checked.
+- Measured with the performance example (Release, desktop VM): about 21,600 packages a second (target 10,000) and p99 latency 367 µs (target under 1 ms).
+- Found and fixed: `remote_transport` copied every package, local carriers included; now only shared packages are copied. The remaining local-carrier cost with a transport registered is in design §5.2 (open, for decision).
 
 ## Phase 6. Documentation
 

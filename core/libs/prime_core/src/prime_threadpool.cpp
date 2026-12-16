@@ -627,8 +627,14 @@ void threadpool::thread_entry
         PRIME_TP_LOG("executing job id=" << current_job.id);
         current_job.callback(current_job.cancel, current_job.user_data);
 
+        // on_complete runs on the worker thread, outside the lock, before the job
+        // counts as finished: wait() returns only after it has run. It must be
+        // short and must not call wait().
+        if (on_complete_cb)
+            on_complete_cb(completed_id);
+
         // Normal completion — disarm the guard and do cleanup manually so that
-        // on_complete and consider_scale_down run outside the lock
+        // consider_scale_down runs with the lock held once
         guard.armed = false;
 
         {
@@ -640,11 +646,6 @@ void threadpool::thread_entry
             idle_condition.notify_all();
             pool_condition.notify_all();
         }
-
-        // on_complete runs on the worker thread, outside the lock;
-        // must be short and must not call wait()
-        if (on_complete_cb)
-            on_complete_cb(completed_id);
 
         if (shutdown)
             return;

@@ -77,6 +77,7 @@ target_sources(prime_notification_unit_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/unit_tests/prime_notification_ext_test.cpp   # header, timestamper and ordering tests
     ${CMAKE_CURRENT_SOURCE_DIR}/unit_tests/prime_network_test.cpp   # frames and sharing between stores
     ${CMAKE_CURRENT_SOURCE_DIR}/unit_tests/prime_network_startup_test.cpp   # discovery, synchronisation and peers
+    ${CMAKE_CURRENT_SOURCE_DIR}/unit_tests/prime_network_examples_test.cpp   # the network examples' scenarios, checked
 )
 
 target_link_libraries(prime_notification_unit_tests PRIVATE
@@ -149,12 +150,47 @@ set_target_properties(prime_notification_performance PROPERTIES
 )
 
 # ────────────────────────────────────────────────────────────────────────────────
+# Executables: network example applications (built when PRIME_NETWORKING is ON)
+#   network_basic        two stores sharing a carrier over loopback
+#   network_startup      a late joiner discovering peers and synchronising
+#   network_reconnect    closing and reopening a transport, the offline queue, late arrivals
+#   network_auth         a basic authenticator, then hmac_authenticator and a wrong token
+#   network_performance  throughput and latency over loopback, local cost of a transport
+# ────────────────────────────────────────────────────────────────────────────────
+
+set(PRIME_NETWORK_EXAMPLES network_basic network_startup network_reconnect network_auth network_performance)
+
+if (PRIME_NETWORKING)
+    foreach(example IN LISTS PRIME_NETWORK_EXAMPLES)
+        add_executable(prime_notification_${example})
+
+        target_sources(prime_notification_${example} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/apps/${example}/src/prime_notification_${example}.cpp
+        )
+
+        target_link_libraries(prime_notification_${example} PRIVATE
+            prime_notification
+        )
+
+        set_target_properties(prime_notification_${example} PROPERTIES
+            OUTPUT_NAME "prime_notification_${example}"
+        )
+    endforeach()
+endif()
+
+# ────────────────────────────────────────────────────────────────────────────────
 # Tests: run each example application under CTest (each must exit with status 0)
 # ────────────────────────────────────────────────────────────────────────────────
 
 add_test(NAME prime_notification_basic COMMAND prime_notification_basic)
 add_test(NAME prime_notification_robust COMMAND prime_notification_robust)
 add_test(NAME prime_notification_performance COMMAND prime_notification_performance)
+
+if (PRIME_NETWORKING)
+    foreach(example IN LISTS PRIME_NETWORK_EXAMPLES)
+        add_test(NAME prime_notification_${example} COMMAND prime_notification_${example})
+    endforeach()
+endif()
 
 # ────────────────────────────────────────────────────────────────────────────────
 # Optional: install targets (uncomment if needed)

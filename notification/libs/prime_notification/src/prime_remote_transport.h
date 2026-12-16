@@ -125,8 +125,8 @@ class remote_transport : public transport
     private:
     //-------------------------------------------------------------------------
 
-    /// @brief Stamp (if shared) and hand to the engine; returns the package to deliver locally
-    package prepare ( const package &pkg, bool &shared );
+    /// @brief The engine, if this package's carrier is shared and sharing is running; null otherwise
+    std::shared_ptr<detail::network_engine> sharing ( const package &pkg );
 
     transport_settings                      settings_;          ///< sharing settings
     std::shared_ptr<prime::authenticator>   auth_;              ///< optional authenticator

@@ -32,6 +32,7 @@
 #include <iostream>
 #include <map>
 #include <optional>
+#include <sstream>
 #include <chrono>
 #include <type_traits>
 #include <atomic>

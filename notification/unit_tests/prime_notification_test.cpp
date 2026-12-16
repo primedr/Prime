@@ -1388,11 +1388,15 @@ TEST_CASE("Regression fixes", "[regression]") {
             received.fetch_add(1, std::memory_order_relaxed);
         }));
 
+        // The churn pauses between cycles: mutexes needn't be fair (macOS's aren't),
+        // and a thread re-taking the carrier lock in a tight loop can starve the
+        // notification thread, which slows delivery without losing anything
         std::atomic<bool> churning{true};
         std::thread churn([&]{
             while (churning.load()) {
                 n.carrier_register("churn");
                 n.carrier_unregister("churn");
+                std::this_thread::sleep_for(std::chrono::microseconds(100));
             }
         });
 
@@ -1400,9 +1404,10 @@ TEST_CASE("Regression fixes", "[regression]") {
         for (int i = 0; i < COUNT; ++i)
             n.dispatch("steady", "t", i);
 
-        REQUIRE(wait_until([&]{ return received.load() == COUNT; }, std::chrono::seconds(30)));
+        const bool all = wait_until([&]{ return received.load() == COUNT; }, std::chrono::seconds(30));
         churning = false;
-        churn.join();
+        churn.join();                       // before any REQUIRE, so a failure can't leave it running
+        REQUIRE(all);
         REQUIRE(received == COUNT);
         n.carrier_unregister("steady");
     }

@@ -153,33 +153,21 @@ void remote_transport::detach
 }
 
 ///-----------------------------------------------------------------------------
+/// Only packages on shared carriers are copied (to stamp their origin and
+/// clock); everything else is delivered as it is.
 ///
-package remote_transport::prepare
+std::shared_ptr<detail::network_engine> remote_transport::sharing
 (
-    const package &pkg,         ///< package being published here
-    bool &shared                ///< receives whether it goes to the network
+    const package &pkg          ///< package being published here
 )
 {
-    shared = false;
-
     delivery_target *target = target_.load(std::memory_order_acquire);
 
     if ( !target || !target->carrier_shared(pkg.header().carrier) )
-        return pkg;
+        return nullptr;
 
-    std::shared_ptr<detail::network_engine> engine;
-    {
-        std::lock_guard<std::mutex> lock(engine_mutex_);
-        engine = engine_;
-    }
-
-    if ( !engine )
-        return pkg;             // detached: local delivery only
-
-    package stamped(pkg);
-    engine->stamp(stamped.header_mutable());
-    shared = true;
-    return stamped;
+    std::lock_guard<std::mutex> lock(engine_mutex_);
+    return engine_;             // null once detached: local delivery only
 }
 
 ///-----------------------------------------------------------------------------
@@ -189,18 +177,21 @@ bool remote_transport::forward
     const package &pkg          ///< package being published here
 )
 {
-    bool shared = false;
-    const package out = prepare(pkg, shared);
-
     delivery_target *target = target_.load(std::memory_order_acquire);
-    const bool delivered = target ? target->deliver_now(out) : false;
 
-    if ( shared )
-    {
-        std::lock_guard<std::mutex> lock(engine_mutex_);
-        if ( engine_ ) engine_->send_later(out);
-    }
+    if ( !target )
+        return false;
 
+    std::shared_ptr<detail::network_engine> engine = sharing(pkg);
+
+    if ( !engine )
+        return target->deliver_now(pkg);
+
+    package stamped(pkg);
+    engine->stamp(stamped.header_mutable());
+
+    const bool delivered = target->deliver_now(stamped);
+    engine->send_later(stamped);
     return delivered;
 }
 
@@ -211,18 +202,21 @@ bool remote_transport::dispatch
     const package &pkg          ///< package being published here
 )
 {
-    bool shared = false;
-    const package out = prepare(pkg, shared);
-
     delivery_target *target = target_.load(std::memory_order_acquire);
-    const bool queued = target ? target->deliver_queued(out) : false;
 
-    if ( shared )
-    {
-        std::lock_guard<std::mutex> lock(engine_mutex_);
-        if ( engine_ ) engine_->send_later(out);
-    }
+    if ( !target )
+        return false;
 
+    std::shared_ptr<detail::network_engine> engine = sharing(pkg);
+
+    if ( !engine )
+        return target->deliver_queued(pkg);
+
+    package stamped(pkg);
+    engine->stamp(stamped.header_mutable());
+
+    const bool queued = target->deliver_queued(stamped);
+    engine->send_later(stamped);
     return queued;
 }
 

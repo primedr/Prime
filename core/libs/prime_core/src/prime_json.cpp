@@ -17,6 +17,9 @@
 
 #include "prime_json.h"
 
+#include <algorithm>
+#include <cerrno>
+#include <clocale>
 #include <cmath>
 #include <cstdlib>
 #include <iomanip>
@@ -161,6 +164,38 @@ void put_string
 }
 
 ///-----------------------------------------------------------------------------
+/// Read a JSON real. Uses strtod rather than a stream: libc++ streams refuse
+/// subnormal values (strtod reports them as ERANGE), which are valid reals.
+/// Underflow is accepted (the result is the nearest subnormal or zero);
+/// overflow is refused. The text only ever holds '.', never a locale's comma.
+///
+bool parse_real
+(
+    const std::string &token,   ///< number text: digits, sign, '.', exponent
+    double &out                 ///< receives the value
+)
+{
+    std::string text(token);
+
+    const char point = std::localeconv()->decimal_point[0];
+    if ( point != '.' )
+        std::replace(text.begin(), text.end(), '.', point);
+
+    errno = 0;
+    char *end = nullptr;
+    const double d = std::strtod(text.c_str(), &end);
+
+    if ( end != text.c_str() + text.size() )
+        return false;
+
+    if ( errno == ERANGE && std::isinf(d) )
+        return false;
+
+    out = d;
+    return true;
+}
+
+///-----------------------------------------------------------------------------
 /// Write a finite double in the shortest form that reads back exactly, always marked as a real.
 ///
 void put_real
@@ -190,12 +225,9 @@ void put_real
         os << std::setprecision(precision) << d;
         text = os.str();
 
-        std::istringstream is(text);
-        is.imbue(std::locale::classic());
         double back = 0;
-        is >> back;
 
-        if ( back == d )
+        if ( parse_real(text, back) && back == d )
             break;
     }
 
@@ -571,12 +603,9 @@ std::optional<value> parser::number
 
     if ( is_real )
     {
-        std::istringstream is(token);
-        is.imbue(std::locale::classic());
         double d = 0;
-        is >> d;
 
-        if ( is.fail() )
+        if ( !parse_real(token, d) )
             return fail("json: number out of range");
 
         return value(d);

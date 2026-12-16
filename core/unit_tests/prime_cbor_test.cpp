@@ -198,7 +198,9 @@ TEST_CASE("CBOR enforces decode limits", "[cbor][limits]")
     tight.max_items  = 2;
     tight.max_total  = 8;
 
-    REQUIRE(decodes_to("818180", value::array_t{ value::array_t{ value::array() } }));
+    // Each level wrapped in value(...): a braced list holding one element of the
+    // vector's own type is a copy under C++ rules (CWG 1467), not a nested array
+    REQUIRE(decodes_to("818180", value(value::array_t{ value(value::array_t{ value::array() }) })));
     REQUIRE(rejected("81818180", tight));       // depth 3
     REQUIRE(rejected("6461626364", tight));     // string of 4
     REQUIRE(rejected("83010203", tight));       // 3 items

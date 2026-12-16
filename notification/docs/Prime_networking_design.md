@@ -1,6 +1,6 @@
 # Prime networking: design
 
-Draft for review · Revision 5 · Dec 15, 2026
+Draft for review · Revision 6 · Dec 16, 2026
 
 This design meets `Prime_networking_requirements.md` (revision 10). Requirement ids are in brackets. `Prime_networking_implementation_plan.md` orders the work.
 
@@ -74,6 +74,9 @@ struct carrier_options { bool shared = false; };
 | E6 | `notification::thread_shutdown` is a plain `bool` written by the destructor while the notification thread reads it (a data race found with the thread sanitizer). | Fixed in phase 2: `std::atomic<bool>`. |
 | E7 | Known, not yet fixed: a carrier thread holds its queue lock while calling receivers, so a receiver that registers or unregisters carriers can deadlock against the notification thread (reported by the thread sanitizer as a lock-order inversion; present before this work). | Deferred with E5: both need receivers to be called without holding carrier locks. |
 | E8 | Found in phase 4: `receiver`'s destructor unbinds, but C++ destroys a derived receiver's own members before the base destructor runs. Between the two, a carrier thread can still call the receiver and touch destroyed members (heap corruption seen in the network tests, confirmed with the thread sanitizer; present before this work). | **Open, for decision.** Meanwhile a derived receiver must call `unbind_all()` first in its own destructor; the tests do, and the guide will say so. A library fix would need receivers to unbind before their members go, which the base class alone can't do. |
+| E9 | Found on macOS: a threadpool worker marked a job finished before running its `on_complete`, so `wait()` could return before the last `on_complete` ran (present before this work). | Fixed: `on_complete` runs, still outside the lock, before the job counts as finished. |
+| E10 | Found on macOS: `prime_notification.hpp` uses `std::stringstream` without `<sstream>`; it compiled only because `<format>` (removed in E1) or a newer standard library included it. | Fixed: `<sstream>` included. |
+| E11 | Found on macOS: libc++ streams refuse subnormal reals (`strtod` reports `ERANGE`), so JSON rejected values such as `1e-310`. | Fixed: JSON reads reals with `strtod`, accepting underflow and refusing overflow. Also checked here with Clang 14 and libc++. |
 
 ## 3. Services (`prime_core`, `prime_services.h`)
 
@@ -252,6 +255,10 @@ A remote transport owns an internal engine, created by `attach` and destroyed by
 1. If the package's carrier is shared, the header gets this node's id as `origin`, and its timestamp is raised if needed by the hybrid clock: `t = max(t, newest_seen + 1)`, where `newest_seen` is the newest timestamp sent or received on that carrier [L4].
 2. The package is delivered locally through `delivery_target` (`deliver_now` or `deliver_queued`), exactly as `local_transport` would.
 3. If the carrier is shared, the package is handed to the engine's outbound queue.
+
+Only packages on shared carriers are copied (to stamp them); a package on a local carrier is delivered as it is.
+
+**Cost on local carriers.** While a remote transport is registered, every publish asks `delivery_target::carrier_shared`, which takes the carrier map lock. The performance example measures this at about 5–7% on a local carrier (`forward` on a desktop). With no transport registered there is no cost [B4]. Removing it would need `notification` to pass the carrier's shared option to the transport with the package; **open, for decision**.
 
 Sharing therefore sends a package when it is published, not after local delivery, so carriers need no sharing hook. The engine thread then:
 1. keeps the package in the offline queue if the network is closed or the carrier is still synchronising [L5, D4];
