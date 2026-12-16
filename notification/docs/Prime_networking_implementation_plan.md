@@ -263,6 +263,13 @@ Each new example is also registered with CTest. The phase ends with every unit t
 - `README.md`: new components, the `PRIME_NETWORKING` option, links to the guides.
 - `CHANGELOG.md`: an Unreleased section with the additions, the E1–E4 fixes and the `pkg_header::type` change.
 
+**Status (Dec 16):** written, not yet committed.
+- New `notification/docs/Prime_Networking_User_Guide.md` (sections 1–11 above, plus payload types, timestamps and clocks, performance, receiver lifetime, building without networking, examples). The basic transport and authenticator are the examples above; the own-thread patterns name general frameworks only.
+- New `core/docs/Prime_Value_User_Guide.md`.
+- `Prime_Notification_User_Guide.md`: carrier options, header identity fields, timestamp-ordered history and `late`, `history_last(car)`, the delivery-order rule, the E8 rule, the timestamper, links to the networking guide.
+- `README.md` and `CHANGELOG.md` (Unreleased: added, changed, fixed, known issues).
+- Every code snippet in the guides that doesn't stand for application code was compiled and run against the library.
+
 ## Phase 7. Verification
 
 | Task | Detail | Req |

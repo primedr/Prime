@@ -6,6 +6,8 @@ The Prime Notification System is a lightweight, thread-safe notification framewo
 
 This guide covers the system's design, usage, and examples. It assumes familiarity with C++17 features like lambdas, smart pointers, and templates.
 
+Stores can also share chosen carriers with other stores, in other processes or on other machines, over a network the application supplies. That is described in `Prime_Networking_User_Guide.md`; this guide notes where it touches the features below.
+
 **Key include:**
 
 ```cpp
@@ -42,6 +44,7 @@ The system is built to handle high-throughput scenarios while ensuring thread sa
 - **Tracked vs Untracked Receivers** — This is a deliberate design choice, not a limitation:
   - **Untracked** — Any ordinary object. You are responsible for calling `unbind()` or `unbind_all()` before the object is destroyed. This gives precise, explicit control over binding lifetimes.
   - **Tracked** — Classes that inherit from `prime::receiver`. Bindings are automatically removed when the object is destroyed, with zero additional code at the call site. The only difference is the base class — the binding API is identical.
+- **Shared carriers** — A carrier registered with `carrier_options{true}` is shared with other stores when a remote transport is registered (see the networking guide). Without one, it behaves as any other carrier.
 - **History** — Optional per-carrier, per-topic storage of recent packages. Enables `prime::notification` to act as a thread-safe data store: any thread can fetch the current value of any topic at any time with no binding required, completely independently of the notification delivery cycle.
 - **Logging** — Optional per-carrier CSV logging of all notifications to a file.
 - **Heterogeneous Payloads** — Use `std::any` or `std::map<std::string, std::any>` to bundle mixed types into a single notification.
@@ -76,7 +79,15 @@ The internal callable wrapper created by `make_handle`. Carries the callback and
 
 ### Receiver (`prime_receiver.h`)
 
-Optional base class. Inheriting from `prime::receiver` causes all bindings made via `make_handle(&Method, obj)` to be automatically disconnected when `obj` is destroyed. No other code changes are needed at the binding site.
+Optional base class. Inheriting from `prime::receiver` causes all bindings made via `make_handle(&Method, obj)` to be automatically disconnected when `obj` is destroyed. A receiver that has members its callbacks use should call `unbind_all()` first in its own destructor (see Connection Lifetime Management).
+
+### Transport (`prime_transport.h`, `prime_remote_transport.h`)
+
+How published packages reach their receivers. The default `local_transport` delivers within the store, as always. A `remote_transport`, written by the application and registered with `transport_register`, also shares packages on shared carriers with other stores. See `Prime_Networking_User_Guide.md`.
+
+### Timestamper (`prime_services.h`, in core)
+
+The clock that stamps every package. The system clock by default; an application can register its own with `timestamper_register`.
 
 ---
 
@@ -113,6 +124,12 @@ if (pn.carrier_available("ui")) {
 
 auto carriers = pn.carrier_list();    // returns std::vector<std::string>
 pn.carrier_unregister("ui");          // destroys thread, topics, and history for "ui"
+```
+
+A carrier can be registered with options. The only option is whether it is shared with other stores; it is fixed at registration:
+
+```cpp
+pn.carrier_register("game", carrier_options{true});   // shared when a remote transport is registered
 ```
 
 Unregistering a carrier destroys its background thread and removes all callbacks registered to it, regardless of whether those callbacks were tracked or untracked.
@@ -225,6 +242,10 @@ pn.forward("network", "users", std::vector<std::string>{"alice", "bob"});
 | Ordering | Immediate, in-order | FIFO queue per carrier |
 | Use when | Response needed before continuing | Fire-and-forget; high throughput; expensive callbacks |
 
+**Delivery order on one carrier.** Packages are delivered in the order they reach the carrier. `forward()` reaches it at once; `dispatch()` reaches it later, when the notification thread hands it over. So a `forward()` can be delivered before packages from earlier `dispatch()` calls on the same carrier. History is always kept in timestamp order, whatever the delivery order.
+
+`forward()` returns `false` if the carrier doesn't exist or is shutting down. `dispatch()` returns `true` once the package is queued; if the carrier doesn't exist when the package is handed over, it is discarded.
+
 **Important:** Do not call `forward()` on the same carrier from inside a callback that was itself delivered via `forward()`. This causes a deadlock because `forward()` holds the carrier mutex and a re-entrant `forward()` on the same carrier will wait for it. Use `dispatch()` instead if a callback needs to emit further notifications.
 
 ---
@@ -242,6 +263,17 @@ std::cout << h.carrier                << "\n";   // "ui"
 std::cout << h.topic                  << "\n";   // "temperature"
 std::cout << h.packet_size            << "\n";   // sizeof(payload type), 0 if empty
 bool is_sync = (h.orig_del == delivery::FORWARD);
+```
+
+Every header also identifies its package, which orders history and is the same in every store that shares it:
+
+```cpp
+h.timestamp_us   // microseconds since the Unix epoch, from the timestamper
+h.origin         // node id of the store that published it (empty on local carriers)
+h.run            // random number per process run
+h.id             // the package's number within the run
+h.has(pkg_flag::LATE)        // older than the topic's current value when it was delivered
+h.has(pkg_flag::SYNC_REPLY)  // received during start-up synchronisation (shared carriers)
 ```
 
 ### Checking for payload
@@ -345,6 +377,16 @@ struct MyComponent : public prime::receiver {
 };
 ```
 
+**Members used by callbacks.** C++ destroys a class's own members before it runs the base class destructor, so `~receiver()` removes the bindings only after `MyComponent`'s members are gone. A callback arriving on another thread in that moment would use destroyed members. If callbacks use members, unbind first:
+
+```cpp
+struct Scoreboard : public prime::receiver {
+    ~Scoreboard() { unbind_all(); }     // before scores_ is destroyed
+    void on_score(const package& pkg) { scores_.push_back(pkg.content<int>()); }
+    std::vector<int> scores_;
+};
+```
+
 ### RAII management with `scoped_connection`
 
 For temporary or scope-local bindings, particularly with lambdas or free functions where there is no natural owner object:
@@ -400,7 +442,9 @@ This is a fundamentally different usage model. The producer publishes data as no
 
 **Always up to date.** Because history is written as part of every `forward()` and `dispatch()` call, `history_last()` always returns the most recently published value. There is no polling delay, no cache invalidation problem, and no race between the last write and the next read.
 
-**Timestamped.** Every stored package carries the timestamp from when it was originally published, accessible via `pkg.header().timestamp`. This lets consumers know not just what the current value is, but when it was last updated — useful for detecting stale data.
+**Timestamped.** Every stored package carries the timestamp from when it was originally published, accessible via `pkg.header().timestamp` (text) and `pkg.header().timestamp_us` (microseconds). This lets consumers know not just what the current value is, but when it was last updated — useful for detecting stale data.
+
+**Kept in timestamp order.** History is ordered by timestamp, then by publishing store and package number, not by arrival. A package older than the topic's newest entry — possible with `dispatch()`, and with packages from other stores — is inserted in its place, delivered with `pkg_flag::LATE`, and never becomes the current value. `history_last()` therefore always returns the newest package by timestamp.
 
 ### Setup
 
@@ -434,6 +478,11 @@ for (const auto& pkg : recent) {
 
 // How many entries are stored
 size_t cnt = pn.history_count("sensors", "temperature");
+
+// The current value of every topic on a carrier
+for (const auto& pkg : pn.history_last("sensors")) {
+    std::cout << pkg.header().topic << " updated " << pkg.header().timestamp << "\n";
+}
 ```
 
 `history_last()` returns `std::nullopt` if no notification has been published on that topic yet — always check before use. `history_list()` returns an empty list in the same case.
@@ -564,6 +613,22 @@ std::string now = notification::timestamp();
 // e.g. "2026-03-01 14:32:01.042"
 ```
 
+### Using your own clock
+
+Packages are stamped by a **timestamper**, the system clock by default. Register your own to use a different time source, such as a clock corrected against a time server:
+
+```cpp
+class my_clock : public prime::timestamper {
+public:
+    uint64_t now_us() noexcept override { /* microseconds since the Unix epoch */ }
+};
+
+pn.timestamper_register(std::make_shared<my_clock>());
+pn.timestamper_unregister();    // back to the system clock
+```
+
+Timestamps never go backwards within one notification instance, even if the clock does: each is at least one microsecond after the previous one.
+
 ---
 
 ## Additional Utilities
@@ -591,6 +656,7 @@ if (pn.is_active()) {
 5. Optionally enable `history_active` and `history_limit` for late-joiners, replay, or debugging
 6. Optionally enable `log_open` for per-carrier CSV audit logging
 7. Cleanup is automatic for tracked receivers; call `unbind` or `unbind_all` for untracked ones
+8. Optionally share carriers with other stores: register them with `carrier_options{true}` and register a transport (see `Prime_Networking_User_Guide.md`)
 
 The system is deliberately simple yet flexible — suitable for UI updates, inter-module messaging, logging hubs, event buses, sensor data distribution, and real-time state management.
 
@@ -598,4 +664,5 @@ For deeper insight see the example files:
 - `prime_notification_basic.cpp` — basic binding, forward, and dispatch
 - `prime_notification_test.cpp` — comprehensive unit tests covering all features
 - `prime_notification_robust.cpp` — stress test with multiple carriers and recursive dispatch
+- `prime_notification_network_*.cpp` — sharing between stores (see the networking guide)
 - `prime_notification_performance.cpp` — throughput benchmarks for sync vs async delivery

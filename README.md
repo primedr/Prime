@@ -1,12 +1,12 @@
 # Prime
 
-Prime is a lightweight performance-driven C++17 framework for concurrent, event-driven applications. It provides building-block libraries for thread management, asynchronous job execution, type-safe value containers, and publish-subscribe notification — all designed to compose cleanly and work safely across shared library boundaries.
+Prime is a lightweight performance-driven C++17 framework for concurrent, event-driven applications. It provides building-block libraries for thread management, asynchronous job execution, type-safe value containers, and publish-subscribe notification that can be shared between processes and machines — all designed to compose cleanly and work safely across shared library boundaries.
 
 ## Projects
 
 ### core (`prime_core`)
 
-The core library. Provides four foundational types used throughout the framework.
+The core library. Provides the foundational types used throughout the framework.
 
 **`prime::threadpool`** — A priority-ordered worker-thread pool. Supports five job priority levels, starvation prevention via aging, per-job deadlines, cancellation, completion callbacks, and optional auto-scaling. → [User Guide](core/docs/Prime_Threadpool_User_Guide.md)
 
@@ -16,9 +16,15 @@ The core library. Provides four foundational types used throughout the framework
 
 **`prime::queue<Type>`** — A thread-safe blocking FIFO queue with shutdown support, built on a mutex and condition variable for safe producer-consumer use. → [User Guide](core/docs/Prime_Queue_User_Guide.md)
 
+**`prime::value`** — A self-describing tree value (null, boolean, integer, real, string, bytes, array, map) with lossless, deterministic CBOR and JSON encodings, decode limits for untrusted input, and a registry of codecs that turn application types into values and back. → [User Guide](core/docs/Prime_Value_User_Guide.md)
+
+**Services** — Interfaces an application can supply to Prime: `prime::timestamper` (the clock that stamps packages) and `prime::authenticator` (signs and checks frames sent between stores), with `prime::hmac_authenticator` ready to use and the hashing it is built on (SHA-256, HMAC, PBKDF2).
+
 ### notification (`prime_notification`)
 
 A thread-safe publish-subscribe notification framework built on `prime_core`. Organises messages into named channels (carriers) and string topics. Supports synchronous (`forward`) and asynchronous (`dispatch`) delivery, automatic receiver lifetime management via `prime::receiver`, history as a thread-safe per-topic data store, and optional CSV logging. → [User Guide](notification/docs/Prime_Notification_User_Guide.md)
+
+**Networking** — Stores in different processes or on different machines can share chosen carriers. The application supplies the network as a transport (and optionally an authenticator); Prime handles framing, discovery, start-up synchronisation, ordering by timestamp, duplicates and events. Built by default; configure with `-DPRIME_NETWORKING=OFF` to leave it out. → [User Guide](notification/docs/Prime_Networking_User_Guide.md)
 
 ## Repository Layout
 
@@ -44,9 +50,10 @@ Prime/
     ├── apps/
     │   ├── basic/            # prime_notification_basic example
     │   ├── robust/           # prime_notification_robust example
-    │   └── performance/      # prime_notification_performance example
+    │   ├── performance/      # prime_notification_performance example
+    │   └── network_*/        # sharing between stores: basic, startup, reconnect, auth, performance
     ├── unit_tests/           # Catch2 unit tests
-    └── docs/                 # User guide
+    └── docs/                 # User guides (notification, networking) and the networking design
 ```
 
 ## Supported Platforms
@@ -111,6 +118,11 @@ cmake --build build
 | `prime_core_unit_tests` | Catch2 unit tests for core |
 | `prime_notification` | Static library |
 | `prime_notification_unit_tests` | Catch2 unit tests for notification |
+| `prime_threadpool_*`, `prime_notification_*` | Example applications (`basic`, `robust`, `performance`, and with networking `network_basic`, `network_startup`, `network_reconnect`, `network_auth`, `network_performance`) |
+
+| Option | Default | Effect |
+|---|---|---|
+| `PRIME_NETWORKING` | `ON` | Build sharing between stores into `prime_notification`, and the network examples |
 
 ### Running tests
 
@@ -125,6 +137,8 @@ Or against a manual build directory:
 ```bash
 ctest --test-dir build
 ```
+
+CTest runs every unit test and every example application; each example must exit with status 0.
 
 ## License
 
