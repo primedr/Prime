@@ -207,6 +207,13 @@ TEST_CASE("CBOR enforces decode limits", "[cbor][limits]")
     REQUIRE(rejected("8901020304050607080900", tight));  // input larger than 8 bytes
 
     REQUIRE(rejected("9b00000000ffffffff"));    // huge count, tiny input: no giant allocation
+
+    // The whole input's values are limited too, not just each container's entries
+    decode_limits few;
+    few.max_total_items = 4;
+    REQUIRE(decodes_to("83010203", value(value::array_t{ value(1), value(2), value(3) })));
+    REQUIRE(cbor::decode(from_hex("83010203"), few));          // array + 3 integers = 4 values
+    REQUIRE(rejected("8301028101", few));                       // [1, 2, [1]] = 5 values
 }
 
 TEST_CASE("CBOR decoder never throws on random input", "[cbor][robust]")

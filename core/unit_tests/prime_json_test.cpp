@@ -166,6 +166,11 @@ TEST_CASE("JSON enforces decode limits", "[json][limits]")
     REQUIRE(rejected("[[[[]]]]", tight));
     REQUIRE(rejected("\"abcd\"", tight));
     REQUIRE(rejected("[1,2,3]", tight));
+
+    decode_limits few;
+    few.max_total_items = 4;
+    REQUIRE(json::decode("[1,2,3]", few));                      // array + 3 numbers = 4 values
+    REQUIRE(rejected("[1,2,[1]]", few));                        // 5 values
     REQUIRE(rejected("{\"a\":1,\"b\":2,\"c\":3}", tight));
     REQUIRE(rejected("[\"0123456789012345678901234\"]", tight));
 }

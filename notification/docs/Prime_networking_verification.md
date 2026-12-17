@@ -32,6 +32,25 @@ All but E15 predate the networking work; E15 was in the phase 4 engine.
 
 The earlier GCC 11 ThreadSanitizer reports on `condition_variable::wait_for` (design §8a) do not occur with Clang 14's ThreadSanitizer and the unchanged source, confirming they were false positives.
 
+## 2a. Fixes from the integration evaluation (Dec 16)
+
+An evaluation by a project integrating Prime reported ten items. All were confirmed against the code; the three most serious were reproduced with failing tests before being fixed.
+
+| Item | Severity | Outcome |
+| --- | --- | --- |
+| 1. A store restarted with a stable node id never got back its own values (E16) | High | Fixed; regression test. A first fix by process run was not enough: a store restarted inside the same process shares the run, so the store now remembers the ids of packages it sent. |
+| 2. Refused synchronisation replies skipped, `sync_complete` still sent (E17) | Medium | Fixed; regression test |
+| 3. Lost synchronisation never retried while the same peers remain (E18) | Medium | Fixed; regression test |
+| 4. Two stores sharing a node id ignore each other silently (E19) | Low | `node_conflict` event; regression test. The guide now says the node id must be a device id, unique per store. |
+| 5. Unregistering discards queued publishes without an event | Low | Open |
+| 6. Oversized frames copied before checks; no total-values limit (E20) | Low | Fixed; regression tests (network and core) |
+| 7. Refused sends retried only every 100 ms | Low | Open (would need a "writable again" call on the transport) |
+| 8. Catch2 required and tests always built | Build | Open (older than this work) |
+| 9. `log_open` needs `std::filesystem` (macOS 10.15, iOS 13) | Check | README now states the deployment targets (older than this work) |
+| 10. E5, E7, E8 | Known | Open |
+
+Added at the same time: `transport_settings::source`, marking a store as the session's source of truth (design §7). After these changes: GCC Release 154 of 154; Clang 14 + libc++ 150 of 150 twice; AddressSanitizer + UBSan and ThreadSanitizer clean; network tests 4 of 4 under load; B3 unchanged (20,570 packages a second, p99 343 µs).
+
 ## 3. Performance
 
 **B3** (`prime_notification_network_performance`, two runs):

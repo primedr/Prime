@@ -45,6 +45,7 @@ struct peer_info
     std::string node;               ///< the peer's node id
     uint64_t    start_us      = 0;  ///< when the peer started sharing
     uint64_t    last_heard_us = 0;  ///< when the peer was last heard from
+    bool        source        = false;  ///< the peer announced itself as the session's source of truth
 };
 
 ///-----------------------------------------------------------------------------

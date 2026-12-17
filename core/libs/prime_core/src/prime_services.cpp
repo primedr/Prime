@@ -69,6 +69,7 @@ const noexcept
 {
     return queue_size > 0
         && limits.max_depth > 0 && limits.max_string > 0 && limits.max_items > 0 && limits.max_total > 0
+        && limits.max_total_items > 0
         && discovery_window_us > 0
         && heartbeat_us > 0
         && peer_timeout_us > heartbeat_us

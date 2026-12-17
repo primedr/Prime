@@ -279,7 +279,7 @@ Each new example is also registered with CTest. The phase ends with every unit t
 | 7.3 | Platform builds: macOS, Linux, Windows, iOS and Android toolchain notes. | B1 |
 | 7.4 | Every requirement in the design's traceability table has a test or a documented reason. | all |
 
-**Status (Dec 16):** done, not yet committed. Results, fixes, platform notes and the requirement-by-requirement check are in `Prime_networking_verification.md`. ASan/UBSan and TSan presets added; B3 and B4 met; E12, E13, E14 and E15 fixed.
+**Status (Dec 16):** done, not yet committed. Results, fixes, platform notes and the requirement-by-requirement check are in `Prime_networking_verification.md`. ASan/UBSan and TSan presets added; B3 and B4 met; E12, E13, E14 and E15 fixed. Integration evaluation (Dec 16): E16–E20 fixed and `transport_settings::source` added; see `Prime_networking_verification.md` §2a.
 
 ---
 

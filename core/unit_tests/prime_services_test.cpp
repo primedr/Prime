@@ -85,4 +85,5 @@ TEST_CASE("transport_settings rejects unusable values", "[services][settings]")
     s = transport_settings{}; s.sync_timeout_us = 0;                 REQUIRE_FALSE(s.valid());
     s = transport_settings{}; s.dedupe_us = 0;                       REQUIRE_FALSE(s.valid());
     s = transport_settings{}; s.limits.max_depth = 0;                REQUIRE_FALSE(s.valid());
+    s = transport_settings{}; s.limits.max_total_items = 0;          REQUIRE_FALSE(s.valid());
 }

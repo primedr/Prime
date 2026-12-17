@@ -257,6 +257,12 @@ void network_engine::on_received
         if ( stopping_ )
             return;
 
+        if ( len > settings_.limits.max_total )
+        {
+            events_.emplace_back("dropped", value::map_t{ { "reason", value("too_large") } });
+            return;     // refused before copying
+        }
+
         if ( inbound_.size() >= settings_.queue_size )
         {
             events_.emplace_back("dropped", value::map_t{ { "reason", value("queue_full") } });
@@ -353,6 +359,9 @@ void network_engine::thread_entry
 
         tick(is_open, now);
 
+        if ( is_open && !replies_.empty() )
+            flush_replies();
+
         if ( is_open && (flush || !offline_.empty()) )
             flush_offline();
 
@@ -399,9 +408,23 @@ void network_engine::handle_frame
     const pkg_header &hdr = pkg.header();
     const uint64_t now = steady_us();
 
-    // A node never accepts its own packages back
     if ( hdr.origin == node_id_ )
-        return;
+    {
+        // Start-up messages: our own come back on broadcast networks; any other
+        // run means another store is using this node id
+        if ( hdr.carrier == LINK_CARRIER )
+        {
+            if ( hdr.run != link_run_ && conflicts_.insert(hdr.run).second )
+                post_event("node_conflict", value::map_t{ { "node", value(node_id_) } });
+
+            return;
+        }
+
+        // Packages: drop only those this store sent (a broadcast network echoes
+        // them back). Ours from before a restart are accepted like any other store's.
+        if ( seen_.count(package_key{hdr.origin, hdr.run, hdr.id}) != 0 )
+            return;
+    }
 
     // Messages addressed to another node are for that node only (checked before
     // duplicates, so seeing another node's reply never hides this node's own)
@@ -589,7 +612,11 @@ void network_engine::route
     package pkg                     ///< package published here on a shared carrier
 )
 {
-    sync_state &st = syncs_[pkg.header().carrier];
+    // Remembered as seen, so this store recognises its own package if it comes back
+    const pkg_header &hdr = pkg.header();
+    seen_.emplace(package_key{hdr.origin, hdr.run, hdr.id}, steady_us());
+
+    sync_state &st = syncs_[hdr.carrier];
 
     if ( st.step == sync_step::DONE )
     {
@@ -624,6 +651,8 @@ void network_engine::tick
 
             for ( auto &entry : syncs_ )
                 entry.second.step = sync_step::WAITING;
+
+            replies_.clear();   // requesters ask again when the network is back
         }
 
         return;
@@ -641,7 +670,7 @@ void network_engine::tick
             entry.second.step = sync_step::WAITING;
 
         post_event("discovery_started", value::map_t{ { "peers", value(static_cast<int64_t>(peers().size())) } });
-        send_link("discover", value::map_t{ { "node", value(node_id_) }, { "start", value(static_cast<int64_t>(start_us_)) } });
+        send_link("discover", hello());
     }
 
     if ( discovering_ && now >= discovery_end_ )
@@ -654,7 +683,7 @@ void network_engine::tick
     if ( now - last_heartbeat_ >= settings_.heartbeat_us )
     {
         last_heartbeat_ = now;
-        send_link("heartbeat", value::map_t{ { "node", value(node_id_) }, { "start", value(static_cast<int64_t>(start_us_)) } });
+        send_link("heartbeat", hello());
     }
 
     // Peers that went silent
@@ -681,9 +710,22 @@ void network_engine::tick
         sync_state &st = entry.second;
 
         if ( st.step == sync_step::WAITING )
+        {
             begin_sync(entry.first, st, now);
+        }
         else if ( st.step == sync_step::SYNCING && now >= st.deadline )
+        {
+            st.timed_out = true;
             ask_next(entry.first, st, now);
+        }
+        else if ( st.step == sync_step::DONE && st.retry_at != 0 && now >= st.retry_at )
+        {
+            st.retry_at = 0;
+
+            std::lock_guard<std::mutex> lock(peers_mutex_);
+            if ( !peers_.empty() )
+                st.step = sync_step::WAITING;     // try again next tick
+        }
     }
 }
 
@@ -716,7 +758,8 @@ void network_engine::handle_link
     // Every message is a sign of life; most also say when the sender started
     if ( const value *start = payload->find("start") )
     {
-        note_peer(node, as_time(start), now);
+        const value *source = payload->find("source");
+        note_peer(node, as_time(start), source && source->is_bool() && source->as_bool(), now);
     }
     else
     {
@@ -727,8 +770,7 @@ void network_engine::handle_link
 
     if ( topic == "discover" )
     {
-        send_link("discover_reply",
-                  value::map_t{ { "node", value(node_id_) }, { "start", value(static_cast<int64_t>(start_us_)) } }, node);
+        send_link("discover_reply", hello(), node);
     }
     else if ( topic == "leave" )
     {
@@ -760,6 +802,8 @@ void network_engine::handle_link
         {
             const value *count = payload->find("count");
             st.received = (count && count->is_int()) ? count->as_int() : 0;
+            st.retries  = 0;
+            st.retry_at = 0;
             finish_sync(sitr->first, st);
         }
     }
@@ -772,10 +816,12 @@ void network_engine::note_peer
 (
     const std::string &node,        ///< peer node id
     uint64_t start,                 ///< when the peer started sharing
+    bool source,                    ///< the peer announces itself as a source of truth
     uint64_t now                    ///< current time, steady clock µs
 )
 {
-    bool added = false;
+    bool added       = false;
+    bool became_source = false;
     const uint64_t wall = target_.now_us();
     {
         std::lock_guard<std::mutex> lock(peers_mutex_);
@@ -784,8 +830,9 @@ void network_engine::note_peer
 
         if ( pitr == peers_.end() )
         {
-            peers_.emplace(node, peer_entry{ peer_info{node, start, wall}, now });
-            added = true;
+            peers_.emplace(node, peer_entry{ peer_info{node, start, wall, source}, now });
+            added         = true;
+            became_source = source;
         }
         else
         {
@@ -793,27 +840,63 @@ void network_engine::note_peer
             {
                 pitr->second.info.start_us = start;     // the peer restarted with the same node id
                 added = true;
+                became_source = source;
             }
+
+            if ( source && !pitr->second.info.source )
+                became_source = true;
+
+            pitr->second.info.source = source;
 
             pitr->second.info.last_heard_us = wall;
             pitr->second.heard              = now;
         }
     }
 
-    if ( !added )
+    if ( added )
+        post_event("peer_joined", value::map_t{ { "node", value(node) }, { "start", value(static_cast<int64_t>(start)) },
+                                                { "source", value(source) } });
+
+    if ( (!added && !became_source) || discovering_ )
         return;
 
-    post_event("peer_joined", value::map_t{ { "node", value(node) }, { "start", value(static_cast<int64_t>(start)) } });
-
-    // Found after the initial window: carriers that found no one try again with it
-    if ( !discovering_ )
+    // Found after the initial window: carriers that found no one try again with it,
+    // and a source of truth is asked for anything newer than what was synchronised
+    // from a store that isn't one
+    for ( auto &entry : syncs_ )
     {
-        for ( auto &entry : syncs_ )
-        {
-            if ( entry.second.step == sync_step::DONE && entry.second.found_none )
-                entry.second.step = sync_step::WAITING;
-        }
+        sync_state &st = entry.second;
+
+        if ( st.step != sync_step::DONE )
+            continue;
+
+        if ( st.found_none || (became_source && !is_source(st.from)) )
+            st.step = sync_step::WAITING;
     }
+}
+
+///-----------------------------------------------------------------------------
+///
+bool network_engine::is_source
+(
+    const std::string &node         ///< peer node id
+)
+const
+{
+    std::lock_guard<std::mutex> lock(peers_mutex_);
+
+    auto pitr = peers_.find(node);
+    return pitr != peers_.end() && pitr->second.info.source;
+}
+
+///-----------------------------------------------------------------------------
+///
+value network_engine::hello
+()
+const
+{
+    return value::map_t{ { "node", value(node_id_) }, { "start", value(static_cast<int64_t>(start_us_)) },
+                         { "source", value(settings_.source) } };
 }
 
 ///-----------------------------------------------------------------------------
@@ -843,7 +926,10 @@ void network_engine::remove_peer
     for ( auto &entry : syncs_ )
     {
         if ( entry.second.step == sync_step::SYNCING && entry.second.from == node )
+        {
+            entry.second.timed_out = true;
             ask_next(entry.first, entry.second, now);
+        }
     }
 }
 
@@ -859,9 +945,10 @@ void network_engine::begin_sync
 {
     std::vector<peer_info> known = peers();
 
+    // Sources of truth first, then the oldest (start time, then node id)
     std::sort(known.begin(), known.end(), [](const peer_info &a, const peer_info &b)
     {
-        return std::tie(a.start_us, a.node) < std::tie(b.start_us, b.node);
+        return std::make_tuple(!a.source, a.start_us, a.node) < std::make_tuple(!b.source, b.start_us, b.node);
     });
 
     st.sources.clear();
@@ -873,6 +960,8 @@ void network_engine::begin_sync
     st.from.clear();
     st.received   = 0;
     st.found_none = false;
+    st.timed_out  = false;
+    st.retry_at   = 0;
     st.step       = sync_step::SYNCING;
 
     ask_next(car, st, now);
@@ -912,10 +1001,20 @@ void network_engine::ask_next
         return;
     }
 
-    // Nobody (left) shares it
+    // Nobody (left) had anything. If a peer didn't answer in time, try again
+    // later with backoff (from the sync timeout, doubling, at most a minute).
     st.from.clear();
     st.received   = 0;
     st.found_none = true;
+
+    if ( st.timed_out )
+    {
+        const uint64_t backoff = std::min<uint64_t>(settings_.sync_timeout_us << std::min<uint32_t>(st.retries, 6),
+                                                    60'000'000);
+        st.retry_at = now + backoff;
+        ++st.retries;
+    }
+
     finish_sync(car, st);
 }
 
@@ -971,7 +1070,7 @@ void network_engine::serve_sync
     }
 
     const value *held = request.find("held");
-    int64_t count = 0;
+    std::vector<reply> batch;
 
     for ( const auto &pkg : values )
     {
@@ -981,11 +1080,43 @@ void network_engine::serve_sync
         if ( have && as_time(have) >= hdr.timestamp_us )
             continue;           // the requester already holds this or newer
 
-        if ( send_package(pkg, requester, pkg_flag::SYNC_REPLY) )
-            ++count;
+        batch.push_back(reply{ pkg, requester, pkg_flag::SYNC_REPLY });
     }
 
-    send_link("sync_complete", value::map_t{ { "carrier", value(name) }, { "count", value(count) } }, requester);
+    // All or nothing: without room for every value and sync_complete, the
+    // requester gets no answer, times out and asks again
+    if ( replies_.size() + batch.size() + 1 > settings_.queue_size )
+    {
+        post_event("dropped", value::map_t{ { "reason", value("queue_full") }, { "carrier", value(name) } });
+        return;
+    }
+
+    const int64_t count = static_cast<int64_t>(batch.size());
+
+    for ( auto &r : batch )
+        replies_.push_back(std::move(r));
+
+    replies_.push_back(reply{ link_package("sync_complete", value::map_t{ { "carrier", value(name) }, { "count", value(count) } }),
+                              requester, 0 });
+    flush_replies();
+}
+
+///-----------------------------------------------------------------------------
+/// A refused frame stays at the front and is tried again on the next wake, so
+/// each request's values always go before its sync_complete.
+///
+void network_engine::flush_replies
+()
+{
+    while ( !replies_.empty() )
+    {
+        const reply &r = replies_.front();
+
+        if ( !send_package(r.pkg, r.to, r.flags) )
+            return;
+
+        replies_.pop_front();
+    }
 }
 
 ///-----------------------------------------------------------------------------
@@ -999,6 +1130,17 @@ void network_engine::send_link
     const std::string &to           ///< node it is for, or empty for everyone
 )
 {
+    send_package(link_package(topic, std::move(payload)), to);
+}
+
+///-----------------------------------------------------------------------------
+///
+package network_engine::link_package
+(
+    const std::string &topic,       ///< message name
+    value payload                   ///< message fields
+)
+{
     const uint64_t now = target_.now_us();
 
     pkg_header hdr(timestamp_format(now), delivery::DISPATCH, delivery::DISPATCH, topic, LINK_CARRIER, sizeof(value));
@@ -1007,7 +1149,7 @@ void network_engine::send_link
     hdr.run          = link_run_;
     hdr.id           = ++link_id_;
 
-    send_package(package(hdr, std::move(payload)), to);
+    return package(hdr, std::move(payload));
 }
 
 ///-----------------------------------------------------------------------------

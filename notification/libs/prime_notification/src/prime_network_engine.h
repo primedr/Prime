@@ -30,6 +30,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -123,6 +124,9 @@ class network_engine
         std::string              from;                              ///< peer asked (or synchronised from)
         uint64_t                 deadline = 0;                      ///< when to give up on the peer asked
         int64_t                  received = 0;                      ///< values the peer sent
+        bool                     timed_out = false;                 ///< a peer asked didn't answer in time (or left)
+        uint32_t                 retries  = 0;                      ///< retries since the last successful synchronisation
+        uint64_t                 retry_at = 0;                      ///< when to try again after timeouts (0: not scheduled)
         bool                     found_none = false;                ///< finished without any peer serving it
         std::deque<package>      pending;                           ///< publishes held until synchronised
     };
@@ -140,7 +144,15 @@ class network_engine
     /// @brief Handle a prime.link message addressed to this node (or to everyone)
     void handle_link ( const package &pkg, uint64_t now );
     /// @brief Add or refresh a peer; a new peer found after discovery restarts carriers that found no one
-    void note_peer ( const std::string &node, uint64_t start, uint64_t now );
+    void note_peer ( const std::string &node, uint64_t start, bool source, uint64_t now );
+    /// @brief True if the node is a known peer that announced itself as a source of truth
+    bool is_source ( const std::string &node ) const;
+    /// @brief This store's announcement: node id, start time, source flag
+    value hello () const;
+    /// @brief Build a prime.link message
+    package link_package ( const std::string &topic, value payload );
+    /// @brief Send queued synchronisation replies in order while the transport accepts them
+    void flush_replies ();
     /// @brief Remove a peer, with the given event; carriers waiting on it ask the next peer
     void remove_peer ( const std::string &node, const char *event, uint64_t now );
     /// @brief Start synchronising a carrier from the peers known now
@@ -171,6 +183,14 @@ class network_engine
     void post_event ( const std::string &topic, value payload );
 
     using package_key = std::tuple<std::string, uint64_t, uint64_t>;    ///< (origin, run, id)
+
+    /// @brief A synchronisation reply waiting to be sent
+    struct reply
+    {
+        package     pkg;                ///< value or sync_complete
+        std::string to;                 ///< requester
+        uint8_t     flags = 0;          ///< pkg_flag::SYNC_REPLY for values
+    };
 
     delivery_target                         &target_;       ///< notification instance being shared
     remote_transport                        &transport_;    ///< transport carrying frames
@@ -206,6 +226,8 @@ class network_engine
 
     // Engine thread only
     std::deque<package>                      offline_;      ///< packages held while they can't be sent
+    std::deque<reply>                        replies_;      ///< synchronisation replies, sync_complete last for each request
+    std::set<uint64_t>                       conflicts_;    ///< runs of other stores seen using this node id (reported once each)
     std::map<package_key, uint64_t>          seen_;         ///< package ids seen, with when they were first seen
     uint64_t                                 last_prune_ = 0;   ///< when seen_ was last pruned
     bool                                     was_open_     = false; ///< transport was open at the last tick

@@ -158,6 +158,7 @@ struct status_log : public receiver {
     std::mutex mtx;
     std::map<std::string, int> counts;
     std::map<std::string, value> last;
+    std::map<std::string, std::vector<value>> all;     // every event's details, in order
 
     // Unbind before the members go: ~receiver runs only after they are destroyed
     ~status_log() { unbind_all(); }
@@ -169,6 +170,7 @@ struct status_log : public receiver {
         std::lock_guard<std::mutex> lock(mtx);
         ++counts[pkg.header().topic];
         last[pkg.header().topic] = pkg.content<value>();
+        all[pkg.header().topic].push_back(pkg.content<value>());
     }
     int count(const std::string& topic) { std::lock_guard<std::mutex> lock(mtx); return counts[topic]; }
     std::string text(const std::string& topic, const std::string& key) {
@@ -182,6 +184,15 @@ struct status_log : public receiver {
         return (r && r->is_int()) ? r->as_int() : -1;
     }
     std::string reason(const std::string& topic) { return text(topic, "reason"); }
+    /// True if any event on the topic had the given text field
+    bool any(const std::string& topic, const std::string& key, const std::string& text) {
+        std::lock_guard<std::mutex> lock(mtx);
+        for (const auto& v : all[topic]) {
+            const value* f = v.find(key);
+            if (f && f->is_string() && f->as_string() == text) return true;
+        }
+        return false;
+    }
 };
 
 /// Encode an envelope (optionally addressed and flagged) as a frame
@@ -234,7 +245,7 @@ struct store {
 
     store(const std::shared_ptr<loopback_hub>& hub, const std::string& node_id,
           frame_encoding enc = frame_encoding::CBOR, std::shared_ptr<authenticator> auth = nullptr,
-          bool share_game = true) {
+          bool share_game = true, bool source = false) {
         n.carrier_register("game", carrier_options{share_game});
         n.carrier_register("ui");
         n.history_active("game", true);
@@ -243,10 +254,11 @@ struct store {
         net = hub->connect();
         net->settings().node_id = node_id;
         net->settings().encoding = enc;
+        net->settings().source = source;
         fast(net->settings());
         net->authenticator(std::move(auth));
         REQUIRE(n.transport_register(net));
-        for (const char* topic : {"sync_finished", "peer_joined", "peer_left", "peer_dropped",
+        for (const char* topic : {"sync_started", "sync_finished", "peer_joined", "peer_left", "peer_dropped",
                                   "discovery_finished", "dropped"})
             status.watch(n, topic);
         net->open();

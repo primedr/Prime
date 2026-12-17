@@ -145,6 +145,7 @@ Input from a file, a network or another process may be malformed or hostile. Eve
 | `max_string` | 1 MiB | Longest string or byte string |
 | `max_items` | 65,536 | Most entries in one array or map |
 | `max_total` | 16 MiB | Largest whole input |
+| `max_total_items` | 1,048,576 | Most values in the whole input (`max_items` limits each array or map; this limits them all together, so many small containers can't expand a small input into a huge tree) |
 
 ```cpp
 decode_limits tight;

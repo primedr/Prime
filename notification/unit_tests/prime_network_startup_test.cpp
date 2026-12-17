@@ -443,4 +443,192 @@ TEST_CASE("Peer list", "[network][startup][peers]") {
     }
 }
 
+
+// ════════════════════════════════════════════════════════════════════════════════
+// SECTION 5 — Fixes from the integration evaluation
+// ════════════════════════════════════════════════════════════════════════════════
+
+namespace {
+
+/// A probe whose transport can refuse data frames while still passing prime.link messages
+class refusing_data : public probe_transport {
+public:
+    bool send(const uint8_t* d, size_t n) noexcept override {
+        if (refuse_data.load()) {
+            value env; package pkg; std::string to;
+            if (detail::frame::decode(d, n, nullptr, {}, env) == detail::frame_status::OK &&
+                detail::frame::open(env, pkg, to) == detail::frame_status::OK && pkg.header().carrier != "prime.link")
+                return false;                               // e.g. a full socket buffer
+        }
+        return probe_transport::send(d, n);
+    }
+    std::atomic<bool> refuse_data{false};
+};
+
+} // namespace
+
+TEST_CASE("Restarting with the same node id", "[network][startup][evaluation]") {
+
+    SECTION("a restarted store gets back the values it published before") {
+        auto hub = loopback_hub::create();
+        store a(hub, "node-a");
+        REQUIRE(all_synced(a));
+        {
+            store b(hub, "node-b");
+            REQUIRE(all_synced(b));
+            b.n.forward("game", "t", 7);
+            REQUIRE(wait_until([&]{ return a.n.history_count("game", "t") == 1; }));
+        }
+        store b2(hub, "node-b");
+        REQUIRE(all_synced(b2));
+        REQUIRE(wait_until([&]{ return b2.n.history_count("game", "t") == 1; }));
+        REQUIRE(b2.n.history_last("game", "t")->content<int>() == 7);
+        REQUIRE(b2.n.history_last("game", "t")->header().origin == "node-b");
+    }
+
+    SECTION("this run's own packages sent back are still ignored") {
+        probe_store s;
+        REQUIRE(wait_until([&]{ return s.status.count("sync_finished") == 1; }));
+        s.n.forward("game", "t", 1);
+        REQUIRE(wait_until([&]{ return s.t->sent_count() == 1; }));
+        s.t->inject(s.t->sent.front());                     // a broadcast network echoes it back
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        REQUIRE(s.received.count() == 1);                   // only the local delivery
+    }
+
+    SECTION("another store using this node id is reported once") {
+        probe_store s;
+        status_log events;
+        events.watch(s.n, "node_conflict");
+        REQUIRE(wait_until([&]{ return s.status.count("sync_finished") == 1; }));
+        s.t->inject(make_link("heartbeat", "me", value::map_t{ { "node", value("me") }, { "start", value(5) } }));
+        s.t->inject(make_link("heartbeat", "me", value::map_t{ { "node", value("me") }, { "start", value(5) } }));
+        REQUIRE(wait_until([&]{ return events.count("node_conflict") == 1; }));
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        REQUIRE(events.count("node_conflict") == 1);
+        REQUIRE(s.t->peers().empty());                      // not taken for a peer
+    }
+}
+
+TEST_CASE("Serving synchronisation through a busy transport", "[network][startup][evaluation]") {
+    notification n;
+    n.carrier_register("game", carrier_options{true});
+    n.history_active("game");
+    auto t = std::make_shared<refusing_data>();
+    t->settings().node_id = "me";
+    fast(t->settings());
+    REQUIRE(n.transport_register(t));
+    t->open();
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    n.forward("game", "t", 1);
+    REQUIRE(wait_until([&]{ return t->sent_count() == 1; }));
+
+    t->refuse_data = true;                                  // the buffer fills
+    t->inject(make_link("sync_request", "joiner", value::map_t{ { "carrier", value("game") } }, "me"));
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    REQUIRE(t->links_named("sync_complete").empty());       // not complete while the value is waiting
+
+    t->refuse_data = false;                                 // the buffer drains
+    REQUIRE(wait_until([&]{ return t->links_named("sync_complete").size() == 1; }));
+    REQUIRE(t->sent_count() == 2);                          // the value went, before sync_complete
+    REQUIRE(t->links_named("sync_complete")[0].payload.find("count")->as_int() == 1);
+    n.transport_unregister(t);
+}
+
+TEST_CASE("Synchronisation is retried after timeouts", "[network][startup][evaluation]") {
+    probe_store s;
+    auto beat = [&]{ s.t->inject(make_link("heartbeat", "gm", value::map_t{ { "node", value("gm") }, { "start", value(1) } })); };
+    beat();
+    REQUIRE(wait_until([&]{ return s.requests() == 1; }));             // the gm misses this one
+
+    std::atomic<bool> beating{true};
+    std::thread keep_alive([&]{ while (beating) { beat(); std::this_thread::sleep_for(std::chrono::milliseconds(100)); } });
+
+    REQUIRE(wait_until([&]{ return s.status.count("sync_finished") == 1; }));          // gave up for now
+    REQUIRE(s.status.text("sync_finished", "from").empty());
+    REQUIRE(wait_until([&]{ return s.requests() >= 2; }, std::chrono::seconds(5)));   // asked again while it is alive
+    REQUIRE(s.asked(1) == "gm");
+
+    s.t->inject(make_link("sync_complete", "gm", value::map_t{ { "carrier", value("game") }, { "count", value(0) } }, "me"));
+    REQUIRE(wait_until([&]{ return s.status.count("sync_finished") == 2; }));
+    REQUIRE(s.status.text("sync_finished", "from") == "gm");
+
+    beating = false;
+    keep_alive.join();
+}
+
+TEST_CASE("Frames larger than the decode limit", "[network][evaluation]") {
+    notification n;
+    n.carrier_register("game", carrier_options{true});
+    status_log events;
+    auto t = std::make_shared<probe_transport>();
+    t->settings().limits.max_total = 64;
+    REQUIRE(n.transport_register(t));
+    events.watch(n, "dropped");
+    t->open();
+    t->inject(std::vector<uint8_t>(65, 0x80));                          // refused before it is copied or decoded
+    REQUIRE(wait_until([&]{ return events.count("dropped") == 1; }));
+    REQUIRE(events.reason("dropped") == "too_large");
+    n.transport_unregister(t);
+}
+
+TEST_CASE("Source of truth", "[network][startup][source]") {
+
+    SECTION("a source store is asked first, even though it is not the oldest") {
+        auto hub = loopback_hub::create();
+        store a(hub, "node-a");
+        REQUIRE(all_synced(a));
+        a.n.forward("game", "t", 1);                    // something to synchronise
+        store b(hub, "node-b", frame_encoding::CBOR, nullptr, true, true);    // the source
+        REQUIRE(all_synced(b));
+        REQUIRE(wait_until([&]{ return b.n.history_count("game", "t") == 1; }));
+
+        store c(hub, "node-c");
+        REQUIRE(all_synced(c));
+        REQUIRE(c.status.text("sync_finished", "from") == "node-b");
+    }
+
+    SECTION("peers report which store is a source") {
+        auto hub = loopback_hub::create();
+        store a(hub, "node-a");
+        store b(hub, "node-b", frame_encoding::CBOR, nullptr, true, true);
+        REQUIRE(wait_until([&]{ return a.net->peers().size() == 1; }));
+        const auto peers = a.net->peers();
+        REQUIRE(peers.size() == 1);
+        REQUIRE(peers[0].node == "node-b");
+        REQUIRE(peers[0].source);
+    }
+
+    SECTION("a source found later is asked for anything newer") {
+        auto hub = loopback_hub::create();
+        store a(hub, "node-a"), c(hub, "node-c");
+        REQUIRE(all_synced(a, c));
+        a.n.forward("game", "t", 1);
+        REQUIRE(wait_until([&]{ return c.n.history_count("game", "t") == 1; }));
+        REQUIRE_FALSE(c.status.any("sync_started", "from", "node-b"));
+
+        store b(hub, "node-b", frame_encoding::CBOR, nullptr, true, true);    // e.g. a restarted host
+        REQUIRE(all_synced(b));
+        // c asks it (if it holds nothing newer yet, c falls back as usual)
+        REQUIRE(wait_until([&]{ return c.status.any("sync_started", "from", "node-b"); }));
+        REQUIRE(wait_until([&]{ return a.status.any("sync_started", "from", "node-b"); }));
+    }
+
+    SECTION("with two sources, the oldest of them is asked") {
+        auto hub = loopback_hub::create();
+        store a(hub, "node-a");
+        REQUIRE(all_synced(a));
+        a.n.forward("game", "t", 1);
+        store b(hub, "node-b", frame_encoding::CBOR, nullptr, true, true);
+        REQUIRE(all_synced(b));
+        store d(hub, "node-d", frame_encoding::CBOR, nullptr, true, true);
+        REQUIRE(all_synced(d));
+        REQUIRE(wait_until([&]{ return b.n.history_count("game", "t") == 1 && d.n.history_count("game", "t") == 1; }));
+
+        store c(hub, "node-c");
+        REQUIRE(all_synced(c));
+        REQUIRE(c.status.text("sync_finished", "from") == "node-b");
+    }
+}
+
 #endif

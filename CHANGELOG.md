@@ -16,6 +16,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Package headers carry `timestamp_us`, `origin`, `run`, `id`, `flags` (`pkg_flag::LATE`, `pkg_flag::SYNC_REPLY`) and the payload's `type`.
 - `prime::value` with deterministic CBOR (RFC 8949) and lossless JSON encodings, `decode_limits`, and `codec_registry` for payload types.
 - `prime::authenticator`, `prime::hmac_authenticator` (PBKDF2-HMAC-SHA256 key, HMAC-SHA256 frame codes) and `prime::crypto` (SHA-256, HMAC-SHA256, PBKDF2, constant-time comparison, secure wipe).
+- `transport_settings::source`: marks a store as the session's source of truth; other stores synchronise from a source first, and ask a source found later for anything newer. `peer_info::source` reports it.
+- `prime.status` event `node_conflict`: another store uses this store's node id.
+- `decode_limits::max_total_items`: limits the number of values in a whole CBOR or JSON input.
 - CMake presets `asan` (AddressSanitizer and UndefinedBehaviorSanitizer) and `tsan` (ThreadSanitizer).
 - Examples `prime_notification_network_basic`, `_startup`, `_reconnect`, `_auth` and `_performance`; every example is run by CTest.
 - User guides: networking, `prime::value`.
@@ -37,6 +40,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `notification::unbind_all` could deadlock against a concurrent `bind`.
 - A `connection` (and so a tracked receiver) destroyed after its notification instance read freed memory; it now checks a lifeline shared with the instance, and the two can be destroyed in either order, on any threads.
 - The `robust` examples shared one random-number generator across threads.
+- A store restarted with the same node id now gets back the values it published before restarting.
+- Synchronisation replies refused by a busy transport are retried, and `sync_complete` is sent only after them.
+- Synchronisation that failed because a store didn't answer in time is retried, with backoff, while other stores are known.
+- Frames larger than the decode limit are refused before they are copied.
+- The sharing engine's timers no longer depend on the store's timestamper, so a clock that jumps can't stall start-up.
 - JSON refused subnormal reals (such as `1e-310`) with libc++.
 
 ### Known issues

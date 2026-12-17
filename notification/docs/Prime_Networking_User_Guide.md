@@ -214,7 +214,8 @@ Settings are read when the transport is registered; change them before that.
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `node_id` | empty | This store's id. Empty means a random id each time sharing starts. Set it to something stable (a device or user id) to recognise a store across restarts. |
+| `node_id` | empty | This store's id. Empty means a random id each time sharing starts. Set it to a stable **device** id to recognise a store across restarts. It must be unique per store: not a user id, since one user may have several devices. Two stores using one id are reported as `node_conflict`. |
+| `source` | `false` | This store is the session's source of truth (for example the host or game master's device). Other stores synchronise from a source first, whatever order they started in. See Start-up. |
 | `encoding` | `frame_encoding::CBOR` | How frames this store sends are encoded: `CBOR` (compact binary) or `JSON` (readable text). Stores read both. |
 | `queue_size` | 10,000 | Capacity of each sharing queue (incoming, outgoing, offline). When full, the oldest is dropped and reported. |
 | `limits` | see below | Limits applied to every incoming frame. |
@@ -224,7 +225,7 @@ Settings are read when the transport is registered; change them before that.
 | `sync_timeout_us` | 5 s | How long to wait for a peer's synchronisation answer before asking the next. |
 | `dedupe_us` | 10 min | How long package ids are remembered to drop duplicates. |
 
-`limits` (`decode_limits`): `max_depth` 32, `max_string` 1 MiB, `max_items` 65,536, `max_total` 16 MiB. Frames beyond them are dropped as `decode_failed`, so a malformed or hostile frame can't exhaust memory.
+`limits` (`decode_limits`): `max_depth` 32, `max_string` 1 MiB, `max_items` 65,536 per array or map, `max_total_items` about a million in the whole frame, `max_total` 16 MiB. A frame larger than `max_total` is refused as `too_large` before it is copied; frames beyond the other limits are dropped as `decode_failed`. So a malformed or hostile frame can't exhaust memory.
 
 `settings().valid()` reports whether the settings can be used; `transport_register` refuses invalid ones.
 
@@ -313,7 +314,16 @@ When a remote transport opens, the store joins the other stores sharing with it.
 
 **Discovery.** The store announces itself with its node id and start time, and every store that hears it replies. After `discovery_window_us` (2 s by default) it moves on; if nobody replied, it is the first. Discovery continues for as long as sharing runs: a store keeps answering announcements and adds any store it hears from later — a late reply, a heartbeat, a new store announcing itself.
 
-**Synchronisation.** Each shared carrier then asks the **oldest** store (earliest start time, then node id) for the current value of every topic, telling it the newest timestamp it already holds for each. That store sends only what is newer, from its history, as ordinary packages flagged `SYNC_REPLY`. A store with nothing to offer — it doesn't share the carrier, keeps no history for it, or holds nothing yet — says so, and the next oldest is asked. A store that doesn't answer within `sync_timeout_us` is passed over. If no store has anything, the carrier is synchronised from no one; it tries again when another store is found.
+**Synchronisation.** Each shared carrier then asks a store for the current value of every topic, telling it the newest timestamp it already holds for each. It asks a **source of truth** first (a store whose transport has `settings().source` set), then the **oldest** store (earliest start time, then node id). If several stores are sources, the oldest of them is asked first. The store asked sends only what is newer, from its history, as ordinary packages flagged `SYNC_REPLY`, followed by a completion message; if its transport is busy, the replies wait and are retried, and the completion is only sent after the last of them. A store with nothing to offer — it doesn't share the carrier, keeps no history for it, or holds nothing yet — says so, and the next is asked. A store that doesn't answer within `sync_timeout_us` is passed over. If no store has anything, the carrier is synchronised from no one; it tries again when another store is found, and, if a store didn't answer in time, again after a while (from `sync_timeout_us`, doubling, at most a minute) for as long as other stores are known.
+
+**Source of truth.** Mark the store that should define the session's state, such as the host's device, before registering its transport:
+
+```cpp
+net->settings().source = true;
+pn.transport_register(net);
+```
+
+A source found after start-up — a host that joins or restarts later — is asked for anything newer than what each carrier holds. Being a source only decides where synchronisation pulls from: packages published by any store are still ordered by timestamp, so a newer value from another store still becomes current. A source synchronises from the others like any store, so a restarted host catches up before it publishes.
 
 **Publishes wait for synchronisation.** While a carrier synchronises, what the store publishes on it is delivered locally at once and sent when synchronisation finishes. Packages from other stores keep arriving meanwhile and merge by timestamp.
 
@@ -323,14 +333,15 @@ When a remote transport opens, the store joins the other stores sharing with it.
 
 ```cpp
 for (const peer_info& p : net->peers())
-    std::cout << p.node << " started " << p.start_us << " last heard " << p.last_heard_us << "\n";
+    std::cout << p.node << (p.source ? " (source)" : "") << " started " << p.start_us
+              << " last heard " << p.last_heard_us << "\n";
 ```
 
 The list is informative only: a sender never needs it.
 
 **Heartbeats and leaving.** Every store sends a heartbeat each `heartbeat_us`. A store not heard from for `peer_timeout_us` is dropped. A store whose transport is unregistered announces it is leaving and is removed at once.
 
-**Reconnecting and restarting.** When a transport reopens, discovery and synchronisation run again, and the store receives only what is newer than what it holds. Stores keep no saved state: a restarted store starts empty and synchronises like a new one, and other stores see its new start time.
+**Reconnecting and restarting.** When a transport reopens, discovery and synchronisation run again, and the store receives only what is newer than what it holds. Stores keep no saved state: a restarted store starts empty and synchronises like a new one — including the values it published itself before restarting, which other stores hold — and other stores see its new start time.
 
 **Limits.**
 
@@ -438,7 +449,8 @@ pn.bind("prime.status", "peer_joined", make_handle([](const package& pkg) {
 | `transport_closed` | — |
 | `transport_error` | `code`, `what` |
 | `discovery_started`, `discovery_finished` | `peers` (number known) |
-| `peer_joined` | `node`, `start` (also raised when a store restarts with the same node id) |
+| `peer_joined` | `node`, `start`, `source` (also raised when a store restarts with the same node id) |
+| `node_conflict` | `node`: another store is using this store's node id (raised once per other store) |
 | `peer_left`, `peer_dropped` | `node`, `start` |
 | `sync_started` | `carrier`, `from` (the store asked) |
 | `sync_finished` | `carrier`, `from` (empty if no one), `received` (values received) |
@@ -463,7 +475,8 @@ Events never contain tokens or keys.
 | `no_codec` | The payload's type has no codec here. Register the same codecs in every store. |
 | `not_shared` | The carrier isn't registered as shared in this store. Register it with `carrier_options{true}`. |
 | `duplicate` | The same package arrived twice (normal on networks that duplicate frames). |
-| `queue_full` | Incoming frames arrived faster than the store handles them. Raise `queue_size`, or publish less in bursts. |
+| `queue_full` | Incoming frames arrived faster than the store handles them, or replies to a synchronisation request didn't fit in the queue (the requester asks again). Raise `queue_size`, or publish less in bursts. |
+| `too_large` | A frame larger than `limits.max_total` was refused before it was copied. |
 | `bad_link` | A malformed start-up message. |
 
 **`send_failed` reasons** (outgoing):
@@ -473,6 +486,8 @@ Events never contain tokens or keys.
 | `no_codec` | Add a codec for the payload's type. |
 | `too_large` | The frame is larger than `max_frame_size()`. Send less per package, or use a transport that takes larger frames. |
 | `auth_refused` | The authenticator's `sign` returned `false`. |
+
+**`node_conflict`.** Two stores are using the same node id, so they ignore each other's start-up messages. Give each device its own id.
 
 **Stores don't see each other.** Is the transport reporting `opened()`? Are `received` frames reaching Prime (watch for `dropped` events)? Do both stores use the same authenticator?
 

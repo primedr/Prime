@@ -62,7 +62,7 @@ Prime targets any platform with a conforming C++17 toolchain. There are no platf
 
 Tested platforms include macOS (Apple Clang), Linux (GCC, Clang), and Windows (MSVC). Any other platform supported by a C++17-conforming compiler — embedded targets, BSDs, and so on — should work without modification.
 
-The minimum compiler versions required for full C++17 support are GCC 7, Clang 5, Apple Clang 10 (Xcode 10), and MSVC 19.14 (Visual Studio 2017 15.7).
+The minimum compiler versions required for full C++17 support are GCC 7, Clang 5, Apple Clang 10 (Xcode 10), and MSVC 19.14 (Visual Studio 2017 15.7). `prime_notification` uses `std::filesystem` (for `log_open`), which on Apple platforms needs a deployment target of macOS 10.15 or iOS 13 or later; on GCC 8 and earlier it also needs `-lstdc++fs`.
 
 ## Dependencies
 

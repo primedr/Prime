@@ -300,6 +300,7 @@ class decoder
     size_t               len_;          ///< input length
     size_t               pos_ = 0;      ///< read position
     const decode_limits &limits_;       ///< limits to enforce
+    size_t               count_ = 0;    ///< values decoded so far (max_total_items)
     std::string          error_;        ///< first error found
 };
 
@@ -401,6 +402,9 @@ std::optional<value> decoder::item
 {
     if ( depth > limits_.max_depth )
         return fail("cbor: nesting deeper than the limit");
+
+    if ( ++count_ > limits_.max_total_items )
+        return fail("cbor: more values than the limit");
 
     uint8_t major = 0, info = 0;
     uint64_t arg = 0;

@@ -102,7 +102,8 @@ enum class frame_encoding : uint8_t
 ///
 struct transport_settings
 {
-    std::string     node_id;                            ///< this node's id; empty means a random id each time sharing starts
+    std::string     node_id;                            ///< this node's id: a stable device id, unique per store; empty means a random id each time sharing starts
+    bool            source              = false;        ///< this store is the session's source of truth: other stores synchronise from it first
     frame_encoding  encoding            = frame_encoding::CBOR;  ///< encoding for frames this node sends
     size_t          queue_size          = 10'000;       ///< capacity of each sharing queue (inbound, outbound, offline)
     decode_limits   limits;                             ///< limits applied to every incoming frame

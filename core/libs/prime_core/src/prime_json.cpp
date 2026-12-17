@@ -367,6 +367,7 @@ class parser
     size_t               pos_ = 0;      ///< read position
     const decode_limits &limits_;       ///< limits to enforce
     std::string          error_;        ///< first error found
+    size_t               count_ = 0;    ///< values parsed so far (max_total_items)
 };
 
 ///-----------------------------------------------------------------------------
@@ -778,6 +779,9 @@ std::optional<value> parser::item
 {
     if ( depth > limits_.max_depth )
         return fail("json: nesting deeper than the limit");
+
+    if ( ++count_ > limits_.max_total_items )
+        return fail("json: more values than the limit");
 
     skip_space();
 

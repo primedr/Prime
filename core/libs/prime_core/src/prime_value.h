@@ -40,6 +40,7 @@ struct decode_limits
     size_t max_string = 1 << 20;        ///< longest string or byte string, in bytes
     size_t max_items  = 1 << 16;        ///< most entries in one array or map
     size_t max_total  = 16 << 20;       ///< largest whole input, in bytes
+    size_t max_total_items = 1 << 20;   ///< most values in the whole input (arrays and maps limit their own entries with max_items)
 };
 
 ///-----------------------------------------------------------------------------

@@ -1,6 +1,6 @@
 # Prime networking: design
 
-Draft for review · Revision 6 · Dec 16, 2026
+Draft for review · Revision 7 · Dec 16, 2026
 
 This design meets `Prime_networking_requirements.md` (revision 10). Requirement ids are in brackets. `Prime_networking_implementation_plan.md` orders the work.
 
@@ -81,6 +81,11 @@ struct carrier_options { bool shared = false; };
 | E13 | Found in phase 7 (ThreadSanitizer): `threadpool`'s constructor filled its worker list without the pool lock while started workers read it, and workers read `shutdown` outside the lock (present before this work). | Fixed: both under the pool lock. |
 | E14 | Found in phase 7 (ThreadSanitizer): `bind` takes the carrier lock then the receiver registry lock, `unbind_all` took them in the other order; concurrent use could deadlock (present before this work). | Fixed: `unbind_all` releases the registry lock before unbinding. |
 | E15 | Found in phase 7 (a test failing under load with Clang): the sharing engine ran its timers (discovery window, heartbeats, peer and synchronisation timeouts, duplicate pruning) on the store's timestamper, so a timestamper whose time jumped back stalled start-up until it caught up. | Fixed: timers use the steady clock; the timestamper still gives package timestamps, the store's start time and the times reported by `peers()`. |
+| E16 | Found by an integration evaluation: a store dropped every frame carrying its own node id, including synchronisation replies, so a store restarted with a stable node id never got back the values it had published. | Fixed: a store drops only packages it sent itself (their ids are remembered with the duplicates); its own from before a restart are accepted. |
+| E17 | Evaluation: a synchronisation reply the transport refused was skipped and `sync_complete` still sent. | Fixed: replies and `sync_complete` go through a queue retried while the transport refuses; all of a request's replies or none are queued. |
+| E18 | Evaluation: start-up messages are never resent, so a lost request or slow peer left a carrier synchronised "from no one" until a new peer appeared. | Fixed: after a timeout, synchronisation is retried with backoff (from `sync_timeout_us`, doubling, at most a minute) while peers are known. |
+| E19 | Evaluation: two stores with the same node id silently ignored each other. | Fixed: a start-up message with this node id from another run raises `node_conflict` once. |
+| E20 | Evaluation: frames of any size were copied before any check, and CBOR/JSON limited entries per container but not in total. | Fixed: frames over `limits.max_total` are refused as `too_large` before copying; `decode_limits::max_total_items` limits values in a whole input. |
 
 ## 3. Services (`prime_core`, `prime_services.h`)
 
@@ -303,7 +308,9 @@ Holds shared publishes while the transport is closed or their carrier is synchro
 | --- | --- |
 | `transport_opened`, `transport_closed`, `transport_error` | `{encrypted, code, what}` |
 | `discovery_started`, `discovery_finished` | `{peers}` |
-| `peer_joined`, `peer_left`, `peer_dropped` | `{node, start}` |
+| `peer_joined` | `{node, start, source}` |
+| `peer_left`, `peer_dropped` | `{node, start}` |
+| `node_conflict` | `{node}` |
 | `sync_started`, `sync_finished` | `{carrier, from, received}` |
 | `dropped` | `{reason, carrier}`: `bad_prefix`, `auth_failed`, `decode_failed`, `duplicate`, `not_shared`, `no_codec` |
 | `send_failed` | `{reason, carrier, topic}`: `no_codec`, `too_large` |
@@ -368,11 +375,15 @@ A peer serving a request sends each topic's current value that is newer than the
 
 **Values come from history.** History is kept in timestamp order, so each topic's last entry is its current value; a peer serves `history_last(carrier)`, the last entry of every topic (empty "gone" packages included). A carrier without history is a stream of events with no state, as it is locally: it has nothing to offer, so it answers `sync_unavailable` and the requester asks the next oldest peer. Only a peer holding values can help, so "not shared", "no history" and "nothing yet" are answered the same way. `notification::history_last(carrier)` is also public, alongside `history_last(carrier, topic)`.
 
-**Who serves.** A store answers requests whatever its own state, including while it is still synchronising itself.
+**Who serves.** A store answers requests whatever its own state, including while it is still synchronising itself. Its replies and the closing `sync_complete` go through a queue retried while the transport refuses frames, so `sync_complete` always follows every value; if the queue has no room for all of them, none are queued and the requester's timeout and retry take over.
+
+**Source of truth.** `transport_settings::source` marks a store as the session's source of truth. `discover`, `discover_reply` and `heartbeat` carry `{node, start, source}`. Peers are ordered sources first, then by start time and node id. A peer that newly announces itself as a source after the initial window makes every carrier that synchronised from a non-source (or from no one) synchronise again, asking for anything newer.
+
+**Own packages.** A store remembers the ids of packages it sends, with the duplicates, and drops only those if they come back. Packages carrying its node id from another run (before a restart) are accepted. A start-up message carrying its node id from another run means another store uses the same id: `node_conflict` is raised once per run.
 
 **Ordering.** On an ordered transport the values arrive before `sync_complete`. On an unordered one (UDP) some may arrive just after it; they are still delivered and merged by timestamp, only the carrier's held publishes may go out slightly earlier.
 
-**Limits.** A peer that doesn't answer within `sync_timeout_us` is passed over; if every peer is passed over or has nothing to offer, the carrier finishes "from no one" and tries again only when a new peer is found. The request carries one entry per topic, so a carrier with very many topics can exceed the transport's frame size; that limit is documented.
+**Limits.** A peer that doesn't answer within `sync_timeout_us` is passed over; if every peer is passed over or has nothing to offer, the carrier finishes "from no one" and tries again when a new peer is found, and, if any peer timed out, after a backoff (from `sync_timeout_us`, doubling, at most a minute) while peers are known. The request carries one entry per topic, so a carrier with very many topics can exceed the transport's frame size; that limit is documented.
 
 ## 8. Loopback transport [T8]
 

@@ -1,6 +1,6 @@
 # Prime networking: requirements
 
-Draft for review · Revision 11 · Dec 15, 2026
+Draft for review · Revision 12 · Dec 16, 2026
 
 The design that meets these requirements is `Prime_networking_design.md`, and the work is ordered in `Prime_networking_implementation_plan.md`. Appendix A lists findings in the current code that affect them.
 
@@ -145,7 +145,7 @@ Everything from the network is untrusted. Decoders enforce limits on size, nesti
 `remote_transport` delivers locally like `local_transport` and also shares packages on shared carriers. The application derives from it and implements `send(frame)` (must not block), `max_frame_size()`, `encrypted()` and optionally `ordered()`, and reports `opened()`, `closed()`, `received(frame)` and `error(code, text)` through protected calls, from any thread. The derived class owns connecting, addresses, reconnecting, encryption and topology.
 
 **T2. Transport settings.** *(Must)*
-A remote transport carries the sharing settings, with documented defaults: node id (random if empty), frame encoding (CBOR or JSON), queue size, decode limits, discovery window, heartbeat interval, peer timeout, synchronisation timeout and duplicate-memory duration. Prime reads them when the transport is registered and refuses the registration if they are invalid.
+A remote transport carries the sharing settings, with documented defaults: node id (random if empty; a stable device id, unique per store), whether this store is the session's source of truth, frame encoding (CBOR or JSON), queue size, decode limits, discovery window, heartbeat interval, peer timeout, synchronisation timeout and duplicate-memory duration. Prime reads them when the transport is registered and refuses the registration if they are invalid.
 
 **T3. Authenticator on the transport.** *(Must)*
 `prime_core` defines an abstract `authenticator` (code size, sign, verify). An application may attach one to its remote transport. Prime then signs every outgoing frame before `send` and verifies every incoming frame before accepting it; frames that fail are dropped and reported. With none attached, frames carry no code and Prime accepts whatever the transport delivers.
@@ -199,7 +199,7 @@ When the transport opens, the store announces itself with its node id and start 
 After that, discovery continues in real time for as long as sharing runs. A store keeps answering announcements, and adds any peer it hears from later, through a late reply, a heartbeat or a new store announcing itself. When a peer is found later, every shared carrier that found no one to synchronise with tries again with that peer, so a slow network delays catching up but never loses it.
 
 **D3. Source of truth.** *(Must)*
-For each shared carrier, the oldest store that shares it (earliest start time, then node id).
+For each shared carrier, a store marked as the session's source of truth if there is one (the oldest of them if several), otherwise the oldest store (earliest start time, then node id). A source found after start-up is asked for anything newer than what each carrier holds. Being a source decides where synchronisation pulls from; it doesn't override newer packages from other stores.
 
 **D4. Carrier synchronisation.** *(Must)*
 After discovery, and whenever a carrier is registered as shared later, each shared carrier asks the oldest peer for current values newer than those it holds, topic by topic (and for topics it doesn't hold). Values come from the peer's history. A peer with nothing to offer (it doesn't share the carrier, keeps no history for it, or holds no values yet) says so, and the carrier asks the next oldest; if none has anything, the carrier is synchronised with nothing. Replies are ordinary packages on the carrier with their original headers, marked as replies for the requester; other stores ignore them. The carrier's own publishes are queued until it is synchronised.
@@ -211,7 +211,7 @@ After discovery, and whenever a carrier is registered as shared later, each shar
 Each store sends a heartbeat at the configured interval. A peer not heard from within the timeout is dropped. A store announces leaving when its transport is unregistered.
 
 **D7. Reconnecting and restarting.** *(Must)*
-When the transport reopens, discovery and synchronisation run again from the newest values held. Stores have no saved state, so a restarted store starts empty and synchronises like a new one.
+When the transport reopens, discovery and synchronisation run again from the newest values held. Stores have no saved state, so a restarted store starts empty and synchronises like a new one, receiving back the values it published before restarting. A synchronisation that failed because a store didn't answer in time is retried while other stores are known.
 
 **D8. Documented limit.** *(Must)*
 Synchronisation is one way. Changes made only in a group of stores that worked apart from the oldest store are not pulled into it. The user guide states this.
